@@ -57,6 +57,12 @@ namespace OpenTabletDriver.Slim
         /// </summary>
         public TouchEngine Touch { get; } = new();
 
+        // 相对触摸的死区/限速：0x21 静止时原始坐标仍有约 2 个单位的抖动
+        // （现场抓包最大偶发 29），直接按每包增量移动会让光标自己飘。
+        private Vector2 _touchRelativeAccum;
+        private const float TouchRelativeDeadband = 8f;
+        private const float TouchRelativeMaxStep = 16f;
+
         public SlimHost()
         {
             Log.Output += OnLogMessage;
@@ -75,6 +81,7 @@ namespace OpenTabletDriver.Slim
             Touch.Buttons = Buttons;
             Touch.TouchMove = MoveTouchPointer;
             Touch.TouchMoveRelative = MoveTouchPointerRelative;
+            Touch.TouchMoveReset = ResetTouchPointerRelative;
             Touch.TouchClick = ClickTouchPointer;
 
             // 睡眠唤醒 / 拔插 / 无线断链都会让 HID 设备列表抖动：
@@ -262,16 +269,35 @@ namespace OpenTabletDriver.Slim
         /// </summary>
         public void MoveTouchPointerRelative(Vector2 delta)
         {
-            if (_outputMode is null || _pointer is null || delta.LengthSquared() < 0.0001f)
+            if (_outputMode is null || _pointer is null)
                 return;
 
             var spec = _driver.Tablets.FirstOrDefault()?.Properties.Specifications;
             if (spec?.Touch is null || spec.Digitizer is null)
                 return;
 
+            // 静止时原始触点仍有 1–3 个单位的抖动，先累计到死区以上再动；
+            // 单包超过 MaxStep 的只走 MaxStep，余量留到下一包，避免偶发
+            // 大抖动直接把光标甩出去。
+            _touchRelativeAccum += delta;
+            var length = _touchRelativeAccum.Length();
+            if (length < TouchRelativeDeadband)
+                return;
+
+            var move = _touchRelativeAccum;
+            if (length > TouchRelativeMaxStep)
+            {
+                move *= TouchRelativeMaxStep / length;
+                _touchRelativeAccum -= move;
+            }
+            else
+            {
+                _touchRelativeAccum = Vector2.Zero;
+            }
+
             var rawDelta = new Vector2(
-                delta.X / spec.Touch.MaxX * spec.Digitizer.MaxX,
-                delta.Y / spec.Touch.MaxY * spec.Digitizer.MaxY);
+                move.X / spec.Touch.MaxX * spec.Digitizer.MaxX,
+                move.Y / spec.Touch.MaxY * spec.Digitizer.MaxY);
             var screenDelta = Vector2.TransformNormal(rawDelta, _outputMode.TransformationMatrix);
 
             if (!GetCursorPos(out var current))
@@ -280,6 +306,8 @@ namespace OpenTabletDriver.Slim
             _pointer.SetPosition(new Vector2(current.X + screenDelta.X, current.Y + screenDelta.Y));
             _pointer.Flush();
         }
+
+        public void ResetTouchPointerRelative() => _touchRelativeAccum = Vector2.Zero;
 
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out NativePoint point);

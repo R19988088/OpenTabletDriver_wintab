@@ -683,4 +683,33 @@ OTD 侧同时确认：`%LOCALAPPDATA%\OTDWintab\otd-wintab-17992.log` 在触摸�
   `TouchMove`，点对点直接落到触摸位置。
 - `TouchEngine` 在单指分支按 `TouchMouseMode` 二选一：相对模式发 `TouchMoveRelative`
   增量，绝对模式发 `TouchMove` 坐标；轻点左键逻辑不变。
+## v58（2026-12-07）：Wintab 读取异常堆栈留证
+
+**用户报告**：触摸时驱动读取线程仍可能反复重绑，需要确认异常来源。
+
+**改动**：
+
+- `WintabOutputMode.Read` 的 `base.Read` 外包 try/catch，把完整 `ex.ToString()` 写入
+  `%LOCALAPPDATA%\OTDWintab\wintab-read-error.log` 后重抛；用于区分异常来自
+  `WintabPointer`、`PenButtonPipeline` 还是其他笔管线，而不是只看到 `IndexOutOfRangeException`。
+- 本版未改触摸手势逻辑，只加诊断。
+
+## v59（2026-12-07）：单指相对移动加死区和单包限速
+
+**用户报告**：单指定位非常不稳定，怀疑板子硬件或驱动读取。
+
+**现场取证**：直接抓 `MI_02` 的 `0x21` 原始报文 30 秒，2997 包全是单触点：
+ID5、面积恒定 5143、y 恒定 1910，x 绝大多数为 5126，少数 5127–5135；相邻包
+平均位移 2.02 个触摸单位，最大 29。说明板子/固件的原始点本身只有 1–3 单位抖动，
+不是 OTD 解析错位；但 v57 的相对模式把每个微小 delta 都累加进光标，静止时也会
+持续漂移。
+
+**改动**：
+
+- `TouchEngine` 增加 `TouchMoveReset`：单指开始、结束以及触摸空闲重置时清空
+  相对累计，避免上一次手势的残量带到下一次。
+- `SlimHost.MoveTouchPointerRelative` 先累计原始增量，小于 8 个触摸单位不动；
+  超过 16 单位时单包只走 16，余量留到下一包。8 单位约 0.2mm（PTH-660 触摸区
+  224mm / 8959 单位），能滤掉静止抖动而不影响正常滑动。
+- 保留“单指鼠标式移动（关=点对点）”开关；需要绝对定位时仍可切回点对点模式。
 

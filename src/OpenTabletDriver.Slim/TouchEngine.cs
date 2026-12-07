@@ -96,6 +96,9 @@ namespace OpenTabletDriver.Slim
         /// <summary>单指相对移动：参数是相对上一包的触摸坐标增量。</summary>
         public Action<Vector2>? TouchMoveRelative { get; set; }
 
+        /// <summary>单指开始/结束：让相对模式清掉上一次的累计死区。</summary>
+        public Action? TouchMoveReset { get; set; }
+
         /// <summary>单指轻点：由 SlimHost 注入一次左键按下/抬起。</summary>
         public Action? TouchClick { get; set; }
 
@@ -374,6 +377,7 @@ namespace OpenTabletDriver.Slim
                     _singleStart = touch;
                     _singleStartTicks = now;
                     _singleHasPrev = false;
+                    TouchMoveReset?.Invoke();
                 }
                 else if ((touch - _singleStart).Length() > 30f)
                 {
@@ -461,6 +465,7 @@ namespace OpenTabletDriver.Slim
             _singleActive = false;
             _singleMoved = false;
             _singleHasPrev = false;
+            TouchMoveReset?.Invoke();
 
             if (click)
                 TouchClick?.Invoke();
@@ -543,6 +548,7 @@ namespace OpenTabletDriver.Slim
             _singleMoved = false;
             _singleHasPrev = false;
             _suppressSingleUntilClear = false;
+            TouchMoveReset?.Invoke();
         }
 
         private void Undo()
