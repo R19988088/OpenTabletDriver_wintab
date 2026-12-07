@@ -62,6 +62,7 @@ namespace OpenTabletDriver.Slim
         private Vector2 _touchRelativeAccum;
         private const float TouchRelativeDeadband = 4f;
         private const float TouchRelativeMaxStep = 16f;
+        private const float TouchMouseGain = 1.6f;
 
         public SlimHost()
         {
@@ -299,6 +300,7 @@ namespace OpenTabletDriver.Slim
                 move.X / spec.Touch.MaxX * spec.Digitizer.MaxX,
                 move.Y / spec.Touch.MaxY * spec.Digitizer.MaxY);
             var screenDelta = Vector2.TransformNormal(rawDelta, _outputMode.TransformationMatrix);
+            screenDelta *= TouchMouseGain;
 
             if (!GetCursorPos(out var current))
                 return;
