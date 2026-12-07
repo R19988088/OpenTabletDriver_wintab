@@ -60,7 +60,7 @@ namespace OpenTabletDriver.Slim
         // 相对触摸的死区/限速：0x21 静止时原始坐标仍有约 2 个单位的抖动
         // （现场抓包最大偶发 29），直接按每包增量移动会让光标自己飘。
         private Vector2 _touchRelativeAccum;
-        private const float TouchRelativeDeadband = 8f;
+        private const float TouchRelativeDeadband = 4f;
         private const float TouchRelativeMaxStep = 16f;
 
         public SlimHost()

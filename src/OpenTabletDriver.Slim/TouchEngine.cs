@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
 using OpenTabletDriver.Plugin;
+using OpenTabletDriver.Plugin.Logging;
 using OpenTabletDriver.Plugin.Tablet;
 using OpenTabletDriver.Plugin.Tablet.Touch;
 using OpenTabletDriver.Plugin.Tablet.Wheel;
@@ -38,8 +39,14 @@ namespace OpenTabletDriver.Slim
         private const long ZoomCooldownMs = 90;
 
         // PTH-660 0x21 触点末尾的面积/压力字：手掌约 4500–5200，手指约 500–1100。
-        // 取 2000 做分界；没有 Size 字段的解析器（0）不受影响。
-        private const ushort PalmSizeThreshold = 2000;
+        // 取 1200 做分界，比 2000 更保守；没有 Size 字段的解析器（0）不受影响。
+        private const ushort PalmSizeThreshold = 1200;
+
+        // 双指手势确认：两指同时出现至少 120ms，且两指各自离开起始点
+        // 至少 8 个触摸单位，才允许缩放/旋转。单指画圈时偶尔蹭出的手掌点
+        // 或短暂第二触点，不会再被当成捏合。
+        private const long GestureConfirmMs = 120;
+        private const float GestureMoveMin = 8f;
 
         // 旋转：两指连线角度变化 ≥ 12° 才发一次，两次之间至少隔 350ms。
         private const float RotateFireDegrees = 12f;
@@ -72,6 +79,11 @@ namespace OpenTabletDriver.Slim
         private float _lastAngle;
         private float _zoomBaselineDistance;
         private bool _zoomBaselineSet;
+        private Vector2 _gestureAStart;
+        private Vector2 _gestureBStart;
+        private long _gestureStartTicks;
+        private bool _gestureConfirmed;
+        private long _lastTouchLogTicks;
         private long _lastZoomAt;
         private long _lastRotateAt;
         private long _lastUndoAt;
@@ -414,17 +426,38 @@ namespace OpenTabletDriver.Slim
             var distance = MathF.Sqrt(dx * dx + dy * dy);
             var angle = MathF.Atan2(dy, dx) * 180f / MathF.PI;
 
+            if (now - _lastTouchLogTicks >= 100)
+            {
+                var detail = new List<string>();
+                foreach (var p in points)
+                    detail.Add($"id={p.TouchID} size={p.Size} x={p.Position.X:0} y={p.Position.Y:0}");
+                Log.Write(nameof(TouchEngine), $"触摸多点 n={points.Count} {string.Join(" | ", detail)}", LogLevel.Debug);
+                _lastTouchLogTicks = now;
+            }
+
             if (!_zoomBaselineSet)
             {
                 _zoomBaselineDistance = distance;
                 _zoomBaselineSet = true;
+                _gestureAStart = a;
+                _gestureBStart = b;
+                _gestureStartTicks = now;
+                _gestureConfirmed = false;
             }
             else
             {
-                TryZoom(distance / _zoomBaselineDistance, distance);
+                // 单指画圈时，手掌/边缘偶尔会蹭出第二个触点；如果其中一根
+                // 手指基本没动，就不是捏合。两指都离开起始点后才确认手势。
+                var movedA = (a - _gestureAStart).Length();
+                var movedB = (b - _gestureBStart).Length();
+                if (movedA >= GestureMoveMin && movedB >= GestureMoveMin)
+                    _gestureConfirmed = true;
+
+                if (now - _gestureStartTicks >= GestureConfirmMs && _gestureConfirmed)
+                    TryZoom(distance / _zoomBaselineDistance, distance);
             }
 
-            if (_lastDistance > 1f)
+            if (_lastDistance > 1f && _gestureConfirmed)
                 TryRotate(angle);
 
             _lastDistance = distance;
@@ -544,6 +577,10 @@ namespace OpenTabletDriver.Slim
             _lastDistance = 0f;
             _lastAngle = 0f;
             _zoomBaselineSet = false;
+            _gestureAStart = Vector2.Zero;
+            _gestureBStart = Vector2.Zero;
+            _gestureStartTicks = 0;
+            _gestureConfirmed = false;
             _singleActive = false;
             _singleMoved = false;
             _singleHasPrev = false;
