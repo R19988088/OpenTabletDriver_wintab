@@ -571,3 +571,25 @@ HID 路由/过滤驱动。Wacom 驱动重装后，`wachidrouter_pro.inf` / `waco
   `pressured=186`、`maxP=4732`，`BUTTONS 0x1/0x0`（笔尖压下/抬起）和 `IntuosV2Report` 都在走；
 - `wacom-state.ini` 为 `WTabletServicePro=2`，重复接管/恢复不再把 4 写进记录。
 
+## v52（2026-12-07）：确认触摸 0x21，侧面开关按“断流”处理
+
+**现场抓包**（PTH-660，`MI_02` 44 字节接口，HidSharp 直接读，不经过 OTD）：
+
+- 侧面触控开关拨到「开」：18:28:24.399–18:28:29.378 收到 **499 包 `0x21`**；
+- 拨到「关」：`0x21` 立即停止，之后 44 字节接口完全静默；
+- 全程没有单独的 `0x11` / `0x13` “开关”报文——这个开关是硬件 gate，不是 HID 按键。
+
+OTD 侧同时确认：`%LOCALAPPDATA%\OTDWintab\otd-wintab-17992.log` 在触摸期间
+`lastKind=IntuosV2TouchReport`，`reports` 从 38712 跳到 139289（约 4 秒 2 万包），
+说明 MI_02 的 0x21 已经进了 `WintabOutputMode.ReportReceived → TouchEngine.Feed`。
+
+**改动**：
+
+- `TouchEngine` 新增 `TouchStreamActive`（最近 500ms 是否有 0x21/0xD2）；
+- `Feed` 在超过 500ms 没收到触摸报文时调用 `ResetTouchState()`，只清两指距离/
+  三指计数，**不触发撤销**；避免开关关掉时手指还按着、没有“0 触点”收尾包，
+  下次开开关拿旧状态补发缩放/撤销；
+- 界面“触摸”摘要改为 `触控流 活跃/静默 · 环 … · 触点 …`，静默即没有 0x21 在进来；
+- 文档旧结论“从未收到 0x21”作废：那是 v51 前 Wacom HID 路由驱动还在、MI_02
+  被改写时的现象；v51 解绑后 0x21 正常。
+

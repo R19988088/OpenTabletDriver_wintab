@@ -44,6 +44,10 @@ namespace OpenTabletDriver.Slim
         // 三指撤销：手势结束后 400ms 内不重复触发，避免抬手抖动连发 Ctrl+Z。
         private const long UndoCooldownMs = 400;
 
+        // 触摸报文超过这个时间没来，就当作侧面触控开关关掉/手指离开：清掉手势状态，
+        // 避免关了开关之后还拿旧的两指距离触发缩放或三指撤销。
+        private const long TouchIdleResetMs = 500;
+
         private FeelConfig _config = FeelConfig.Load();
         private long _configTick = Environment.TickCount64;
 
@@ -65,6 +69,23 @@ namespace OpenTabletDriver.Slim
         private bool _zoomArmed = true;
         private long _lastRotateAt;
         private long _lastUndoAt;
+
+        // 最近一包 0x21/0xD2 的时刻。为 0 表示还没收到过，或者刚被空闲超时清掉。
+        private long _lastTouchTicks;
+
+        /// <summary>
+        /// 最近 500ms 内有没有收到过 0x21/0xD2 触摸报文。
+        /// PTH-660 侧面的触控开关没有独立的“开关报文”，它只是让 MI_02 的
+        /// 0x21 流开/停；所以这是判断“触控是否真的在出数据”的唯一依据。
+        /// </summary>
+        public bool TouchStreamActive
+        {
+            get
+            {
+                var last = Interlocked.Read(ref _lastTouchTicks);
+                return last != 0 && Environment.TickCount64 - last < TouchIdleResetMs;
+            }
+        }
 
         /// <summary>收到 0x11 报文的数量。</summary>
         public long RingReports { get; private set; }
@@ -143,6 +164,18 @@ namespace OpenTabletDriver.Slim
             if (report == null)
                 return;
 
+            var now = Environment.TickCount64;
+            var lastTouch = Interlocked.Read(ref _lastTouchTicks);
+
+            // 开关关掉后 0x21 会直接断流；如果当时手指还按在板上，就不会再有
+            // “0 个触点”的收尾包。这里用空闲超时把旧的两指距离/三指计数清掉，
+            // 下一次打开开关时不能拿旧状态补发缩放或撤销。
+            if (lastTouch != 0 && now - lastTouch > TouchIdleResetMs)
+            {
+                ResetTouchState();
+                Interlocked.Exchange(ref _lastTouchTicks, 0);
+            }
+
             // 笔自己的报文（0x10 / 0x1E）每支笔一秒几百包，这里一概不碰，
             // 免得计数和字符串拼接拖慢压感路径。
             if (report is ITabletReport)
@@ -161,6 +194,7 @@ namespace OpenTabletDriver.Slim
 
             if (report is ITouchReport touch)
             {
+                Interlocked.Exchange(ref _lastTouchTicks, now);
                 HandleTouch(touch);
                 return;
             }
@@ -177,7 +211,7 @@ namespace OpenTabletDriver.Slim
 
         /// <summary>界面刷新用的一行摘要。</summary>
         public string Describe() =>
-            $"环 {RingReports} 包 · 触点 {TouchReports} 包 · 撤销 {UndoCount} / 缩放 {ZoomCount} / 旋转 {RotateCount} · 最近 {LastKind} {LastAction}";
+            $"触控流 {(TouchStreamActive ? "活跃" : "静默")} · 环 {RingReports} 包 · 触点 {TouchReports} 包 · 撤销 {UndoCount} / 缩放 {ZoomCount} / 旋转 {RotateCount} · 最近 {LastKind} {LastAction}";
 
         private void RefreshConfig()
         {
@@ -362,6 +396,14 @@ namespace OpenTabletDriver.Slim
                 }
             }
 
+            ResetTouchState();
+        }
+
+        /// <summary>
+        /// 只清手势状态，不触发撤销：开关关掉/手指离开属于“取消”，不是三指抬手。
+        /// </summary>
+        private void ResetTouchState()
+        {
             _gesturePoints = 0;
             _gestureFired = false;
             _lastDistance = 0f;
