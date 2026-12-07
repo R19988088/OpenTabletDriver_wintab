@@ -9,7 +9,10 @@ namespace OpenTabletDriver.Configurations.Parsers.Wacom.IntuosV2
         public IntuosV2TouchReport(byte[] report, ref TouchPoint[]? prevTouches)
         {
             Raw = report;
-            Touches = prevTouches ?? new TouchPoint[MAX_POINTS];
+            // 每包都从空白开始。0x21 只列当前在板上的触点；如果沿用上一包的数组，
+            // 某根手指抬起但这一包没有它的 ID 时，旧点会留在数组里，单指就会被
+            // TouchEngine 当成两指，触发一次假缩放。
+            Touches = new TouchPoint[MAX_POINTS];
 
             for (var i = 0; i < 5; i++)
             {

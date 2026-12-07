@@ -1083,9 +1083,13 @@ lcSysOrg/lcSysExt`）决定，改设备轴对它的位置显示毫无作用—�
 2. **触摸 / 环管线**：
    - `0x11`（`IntuosV2AuxReport`）：`AnalogPositions[0]` 为环的绝对位置（0..71，`report[4]` 的 bit7
      是有效位），按首尾相接处理回绕，每 3 格发一次滚轮 120；环按钮只计数。
-   - `0x21 / 0xD2`（`IntuosV2TouchReport`）：两指间距变化 >15% 发一次 `Ctrl +/-`（回到 ±7% 内重新武装）；
-     两指连线角度变化 ≥12°、间隔 ≥350ms 发一次 `Ctrl+Alt+←/→`；一次手势里同时出现 ≥3 指、
-     抬手时发一次 `Ctrl+Z`（400ms 冷却）。
+   - `0x21 / 0xD2`（`IntuosV2TouchReport`）：恰好两指时，按相对本次手势基准距离的累计变化
+     6% 发一档 `Ctrl +/-`，发完把基准推进到当前位置，90ms 冷却；旧版“相邻两帧变化 >15%”
+     已废弃（慢速捏合攒不到阈值）。两指连线角度变化 ≥12°、间隔 ≥350ms 发一次
+     `Ctrl+Alt+←/→`；一次手势里同时出现 ≥3 指、抬手时发一次 `Ctrl+Z`（400ms 冷却）。
+   - 单指：触摸坐标按 `Touch.MaxX/MaxY → Digitizer.MaxX/MaxY → TransformationMatrix`
+     映射到屏幕，移动 `WindowsPointer`；轻点 ≤250ms 且位移 ≤30 个触摸单位发一次左键。
+     二指手势期间抑制单指点击；笔在 250ms 内有过报文时也不接管单指。
    - 注入全部排到 `OTD Touch Actions` 后台线程，`Feed()` 只做状态计算，绝不因为 SendInput
      卡住而拖慢笔（`Feed` 和笔的报文在同一个设备读取线程上，v32 的死实例事故就是这个线程被占满）。
 3. **Wacom 接管**：一次提权 PowerShell 里按四步执行 —— 杀 Wacom 用户态进程 → `sc config start= disabled`

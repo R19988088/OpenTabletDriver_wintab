@@ -31,11 +31,11 @@ namespace OpenTabletDriver.Slim
         // 环每转过 3 格算一个滚轮刻度（WHEEL_DELTA = 120），太小会抖、太大会顿。
         private const int RingUnitsPerNotch = 3;
 
-        // 双指缩放的触发阈值：两指间距相对上一次变化超过 15% 才动一次，回到 ±7% 内才重新武装，
-        // 这样一次捏合只缩一档，不会连续刷屏。
-        private const float ZoomFireRatio = 1.15f;
-        private const float ZoomRearmLow = 0.93f;
-        private const float ZoomRearmHigh = 1.07f;
+        // 双指缩放的步进阈值：相对“这次手势的基准距离”变化 6% 就发一档，
+        // 发完把基准推到当前位置。旧版是拿相邻两帧比 15%，慢速捏合永远到不了。
+        private const float ZoomStepRatio = 0.06f;
+        private const float ZoomMinDistance = 24f;
+        private const long ZoomCooldownMs = 90;
 
         // 旋转：两指连线角度变化 ≥ 12° 才发一次，两次之间至少隔 350ms。
         private const float RotateFireDegrees = 12f;
@@ -66,12 +66,29 @@ namespace OpenTabletDriver.Slim
         private bool _gestureFired;
         private float _lastDistance;
         private float _lastAngle;
-        private bool _zoomArmed = true;
+        private float _zoomBaselineDistance;
+        private bool _zoomBaselineSet;
+        private long _lastZoomAt;
         private long _lastRotateAt;
         private long _lastUndoAt;
 
         // 最近一包 0x21/0xD2 的时刻。为 0 表示还没收到过，或者刚被空闲超时清掉。
         private long _lastTouchTicks;
+
+        // 单指触控：和触控板一样，一指移光标，轻点一下左键。
+        // 二指手势期间要抑制单指，否则捏合结束剩下一根手指会被当成一次点击。
+        private bool _singleActive;
+        private bool _singleMoved;
+        private bool _suppressSingleUntilClear;
+        private long _singleStartTicks;
+        private Vector2 _singleStart;
+        private long _lastPenTicks;
+
+        /// <summary>单指移动：参数是 0x21 报文里的触摸坐标（0..8959 / 0..5919）。</summary>
+        public Action<Vector2>? TouchMove { get; set; }
+
+        /// <summary>单指轻点：由 SlimHost 注入一次左键按下/抬起。</summary>
+        public Action? TouchClick { get; set; }
 
         /// <summary>
         /// 最近 500ms 内有没有收到过 0x21/0xD2 触摸报文。
@@ -177,9 +194,14 @@ namespace OpenTabletDriver.Slim
             }
 
             // 笔自己的报文（0x10 / 0x1E）每支笔一秒几百包，这里一概不碰，
-            // 免得计数和字符串拼接拖慢压感路径。
+            // 免得计数和字符串拼接拖慢压感路径。记下最近一支笔的时刻，
+            // 笔在附近时触摸硬件本来就会仲裁，软件侧再兜一层，避免手掌把光标带走。
             if (report is ITabletReport)
+            {
+                _lastPenTicks = now;
+                _singleActive = false;
                 return;
+            }
 
             LastKind = report.GetType().Name;
             RefreshConfig();
@@ -314,11 +336,52 @@ namespace OpenTabletDriver.Slim
                     points.Add(point);
             }
 
+            var now = Environment.TickCount64;
+
             if (points.Count == 0)
             {
+                // 先结算单指轻点：FinishGesture 里的 ResetTouchState 会把
+                // _singleActive 清掉，顺序反了就永远不会发左键。
+                FinishSingle();
                 FinishGesture();
+                _suppressSingleUntilClear = false;
                 return;
             }
+
+            if (points.Count == 1)
+            {
+                // 二指/三指刚结束、还剩一根手指时不要点一下；
+                // 笔刚离开 250ms 内也不要接管，避免笔和手掌的仲裁空窗。
+                if (_suppressSingleUntilClear)
+                    return;
+                if (_lastPenTicks != 0 && now - _lastPenTicks < 250)
+                    return;
+
+                var touch = points[0].Position;
+                if (!_singleActive)
+                {
+                    _singleActive = true;
+                    _singleMoved = false;
+                    _singleStart = touch;
+                    _singleStartTicks = now;
+                }
+                else if ((touch - _singleStart).Length() > 30f)
+                {
+                    _singleMoved = true;
+                }
+
+                TouchMove?.Invoke(touch);
+                return;
+            }
+
+            // 二指以上：取消单指点击，进入手势；多出来的触点（手掌/边缘）
+            // 不参与两指距离，只有恰好两指时才做缩放/旋转。
+            if (_singleActive)
+            {
+                _singleActive = false;
+                _singleMoved = false;
+            }
+            _suppressSingleUntilClear = true;
 
             if (points.Count > _gesturePoints)
                 _gesturePoints = points.Count;
@@ -327,6 +390,7 @@ namespace OpenTabletDriver.Slim
             {
                 _lastDistance = 0f;
                 _lastAngle = 0f;
+                _zoomBaselineSet = false;
                 return;
             }
 
@@ -337,31 +401,57 @@ namespace OpenTabletDriver.Slim
             var distance = MathF.Sqrt(dx * dx + dy * dy);
             var angle = MathF.Atan2(dy, dx) * 180f / MathF.PI;
 
-            if (_lastDistance > 1f)
+            if (!_zoomBaselineSet)
             {
-                TryZoom(distance / _lastDistance);
-                TryRotate(angle);
+                _zoomBaselineDistance = distance;
+                _zoomBaselineSet = true;
             }
+            else
+            {
+                TryZoom(distance / _zoomBaselineDistance, distance);
+            }
+
+            if (_lastDistance > 1f)
+                TryRotate(angle);
 
             _lastDistance = distance;
             _lastAngle = angle;
         }
 
-        private void TryZoom(float ratio)
+        private void FinishSingle()
+        {
+            var click = _singleActive && !_singleMoved &&
+                Environment.TickCount64 - _singleStartTicks <= 250;
+            _singleActive = false;
+            _singleMoved = false;
+
+            if (click)
+                TouchClick?.Invoke();
+        }
+
+        private void TryZoom(float ratio, float distance)
         {
             if (!_config.TouchZoom)
                 return;
-
-            if (_zoomArmed && (ratio > ZoomFireRatio || ratio < 2f - ZoomFireRatio))
-            {
-                // ratio > 1 = 两指张开 = 放大；< 1 = 捏合 = 缩小
-                Zoom(ratio > 1f);
-                _zoomArmed = false;
+            if (distance < ZoomMinDistance || _zoomBaselineDistance < ZoomMinDistance)
                 return;
-            }
 
-            if (!_zoomArmed && ratio > ZoomRearmLow && ratio < ZoomRearmHigh)
-                _zoomArmed = true;
+            var now = Environment.TickCount64;
+            if (now - _lastZoomAt < ZoomCooldownMs)
+                return;
+
+            if (ratio >= 1f + ZoomStepRatio)
+            {
+                Zoom(true);
+                _zoomBaselineDistance = distance;
+                _lastZoomAt = now;
+            }
+            else if (ratio <= 1f - ZoomStepRatio)
+            {
+                Zoom(false);
+                _zoomBaselineDistance = distance;
+                _lastZoomAt = now;
+            }
         }
 
         private void TryRotate(float angle)
@@ -408,7 +498,10 @@ namespace OpenTabletDriver.Slim
             _gestureFired = false;
             _lastDistance = 0f;
             _lastAngle = 0f;
-            _zoomArmed = true;
+            _zoomBaselineSet = false;
+            _singleActive = false;
+            _singleMoved = false;
+            _suppressSingleUntilClear = false;
         }
 
         private void Undo()
@@ -420,6 +513,9 @@ namespace OpenTabletDriver.Slim
 
         private void Zoom(bool zoomIn)
         {
+            if (_config.TouchZoomInvert)
+                zoomIn = !zoomIn;
+
             Post(() => Chord(["Ctrl"], WindowsKeyboard.VirtualKey(zoomIn ? "PLUS" : "MINUS")));
             ZoomCount++;
             LastAction = zoomIn ? "缩放 放大" : "缩放 缩小";

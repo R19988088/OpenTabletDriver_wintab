@@ -34,6 +34,12 @@ namespace OpenTabletDriver.Slim
         public bool TouchRotate { get; set; } = true;
         public bool TouchZoom { get; set; } = true;
 
+        /// <summary>
+        /// 双指缩放方向反转：默认两指张开=放大；有些程序把 Ctrl+Plus 当缩小，
+        /// 或用户习惯相反，就在「输入」页打开这个开关。
+        /// </summary>
+        public bool TouchZoomInvert { get; set; }
+
         private static string FilePath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "OTDWintab",

@@ -72,6 +72,8 @@ namespace OpenTabletDriver.Slim
 
             // 环的开关 / 功能就在按键页那份配置里，喂同一个实例，界面一改立刻生效
             Touch.Buttons = Buttons;
+            Touch.TouchMove = MoveTouchPointer;
+            Touch.TouchClick = ClickTouchPointer;
 
             // 睡眠唤醒 / 拔插 / 无线断链都会让 HID 设备列表抖动：
             // 只盯和数位板有关的 VID，插个键盘不能把笔重连一次
@@ -226,6 +228,38 @@ namespace OpenTabletDriver.Slim
 
             StateChanged?.Invoke();
             return OutputState;
+        }
+
+        /// <summary>
+        /// 0x21 触摸坐标（Touch.MaxX/MaxY）→ 屏幕像素。
+        /// 先按 digitizer 的原始量程换算，再套 WintabOutputMode 的同一张
+        /// TransformationMatrix；这样触摸和笔的区域、旋转、多屏映射完全一致。
+        /// </summary>
+        public void MoveTouchPointer(Vector2 touch)
+        {
+            if (_outputMode is null || _pointer is null)
+                return;
+
+            var spec = _driver.Tablets.FirstOrDefault()?.Properties.Specifications;
+            if (spec?.Touch is null || spec.Digitizer is null)
+                return;
+
+            var raw = new Vector2(
+                touch.X / spec.Touch.MaxX * spec.Digitizer.MaxX,
+                touch.Y / spec.Touch.MaxY * spec.Digitizer.MaxY);
+            var screen = Vector2.Transform(raw, _outputMode.TransformationMatrix);
+
+            _pointer.SetPosition(screen);
+            _pointer.Flush();
+        }
+
+        private void ClickTouchPointer()
+        {
+            if (_pointer is null)
+                return;
+
+            _pointer.MouseDown(MouseButton.Left);
+            _pointer.MouseUp(MouseButton.Left);
         }
 
         /// <summary>
