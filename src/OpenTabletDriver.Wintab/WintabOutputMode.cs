@@ -69,6 +69,19 @@ namespace OpenTabletDriver.Wintab
 
         public override void Read(IDeviceReport deviceReport)
         {
+            try
+            {
+                ReadCore(deviceReport);
+            }
+            catch (Exception ex)
+            {
+                WriteReadError(deviceReport, ex);
+                throw;
+            }
+        }
+
+        private void ReadCore(IDeviceReport deviceReport)
+        {
             SyncDisplay();
             StatReport(deviceReport);
 
@@ -89,28 +102,25 @@ namespace OpenTabletDriver.Wintab
             if (deviceReport is ITouchReport)
                 return;
 
+            base.Read(deviceReport);
+        }
+
+        private static void WriteReadError(IDeviceReport? deviceReport, Exception ex)
+        {
             try
             {
-                base.Read(deviceReport);
+                var dir = Path.Combine(
+                    Environment.GetEnvironmentVariable("LOCALAPPDATA")
+                        ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "OTDWintab");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(
+                    Path.Combine(dir, "wintab-read-error.log"),
+                    $"{DateTime.Now:HH:mm:ss.fff} {deviceReport?.GetType().Name}{Environment.NewLine}{ex}{Environment.NewLine}");
             }
-            catch (Exception ex)
+            catch
             {
-                // 诊断用：核心 Device 只记录 ex.Message，丢失堆栈；这里留完整 ToString。
-                try
-                {
-                    var dir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "OTDWintab");
-                    Directory.CreateDirectory(dir);
-                    File.AppendAllText(
-                        Path.Combine(dir, "wintab-read-error.log"),
-                        $"{DateTime.Now:HH:mm:ss.fff} {deviceReport?.GetType().Name}{Environment.NewLine}{ex}{Environment.NewLine}");
-                }
-                catch
-                {
-                    // 诊断写盘失败不能影响重抛
-                }
-                throw;
+                // 诊断写盘失败不能影响重抛
             }
         }
 

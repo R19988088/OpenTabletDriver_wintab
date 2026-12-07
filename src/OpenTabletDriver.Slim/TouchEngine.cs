@@ -48,6 +48,10 @@ namespace OpenTabletDriver.Slim
         private const long GestureConfirmMs = 120;
         private const float GestureMoveMin = 8f;
 
+        // 单指画圈时，手掌边缘会被报成第二个触点；两个点相距超过 1800
+        // 个触摸单位（约 45mm）时按“手掌+手指”处理，只保留更像手指的那个。
+        private const float PalmPairDistance = 1800f;
+
         // 旋转：两指连线角度变化 ≥ 12° 才发一次，两次之间至少隔 350ms。
         private const float RotateFireDegrees = 12f;
         private const long RotateCooldownMs = 350;
@@ -101,6 +105,7 @@ namespace OpenTabletDriver.Slim
         private Vector2 _singlePrev;
         private bool _singleHasPrev;
         private long _lastPenTicks;
+        private readonly Dictionary<byte, Vector2> _lastPointPositions = new();
 
         /// <summary>单指移动：参数是 0x21 报文里的触摸坐标（0..8959 / 0..5919）。</summary>
         public Action<Vector2>? TouchMove { get; set; }
@@ -353,11 +358,52 @@ namespace OpenTabletDriver.Slim
         {
             TouchReports++;
 
+            // 先算每个触点这一包相对上一包移动了多少：下一步判断“手掌+手指”
+            // 时，手掌通常几乎不动，手指在动。
+            var moves = new Dictionary<byte, float>();
+            foreach (var point in report.Touches)
+            {
+                if (point == null)
+                    continue;
+                if (_lastPointPositions.TryGetValue(point.TouchID, out var previous))
+                    moves[point.TouchID] = (point.Position - previous).Length();
+                _lastPointPositions[point.TouchID] = point.Position;
+            }
+
             var points = new List<TouchPoint>(5);
             foreach (var point in report.Touches)
             {
                 if (point != null && point.Size <= PalmSizeThreshold)
                     points.Add(point);
+            }
+
+            var falsePalmPair = false;
+            if (points.Count == 2)
+            {
+                var first = points[0];
+                var second = points[1];
+                var small = first.Size <= second.Size ? first : second;
+                var large = ReferenceEquals(small, first) ? second : first;
+
+                if (large.Size > 900 && small.Size < 700)
+                {
+                    points.Remove(large);
+                    falsePalmPair = true;
+                }
+                else if ((second.Position - first.Position).Length() > PalmPairDistance)
+                {
+                    // 两个点相距太远，不可能是同一只手的双指捏合；丢掉不动
+                    // 或面积更大的那个，让剩下的手指继续走单指光标。
+                    points.Remove(PickPalmPoint(points, moves));
+                    falsePalmPair = true;
+                }
+            }
+
+            if (falsePalmPair)
+            {
+                // 这次不是双指手势，清掉手势状态并允许剩下的单指接管。
+                ResetTouchState();
+                _suppressSingleUntilClear = false;
             }
 
             var now = Environment.TickCount64;
@@ -435,30 +481,40 @@ namespace OpenTabletDriver.Slim
                 _lastTouchLogTicks = now;
             }
 
-            if (!_zoomBaselineSet)
+            if (points.Count == 2)
             {
-                _zoomBaselineDistance = distance;
-                _zoomBaselineSet = true;
-                _gestureAStart = a;
-                _gestureBStart = b;
-                _gestureStartTicks = now;
-                _gestureConfirmed = false;
+                if (!_zoomBaselineSet)
+                {
+                    _zoomBaselineDistance = distance;
+                    _zoomBaselineSet = true;
+                    _gestureAStart = a;
+                    _gestureBStart = b;
+                    _gestureStartTicks = now;
+                    _gestureConfirmed = false;
+                }
+                else
+                {
+                    // 单指画圈时，手掌/边缘偶尔会蹭出第二个触点；如果其中一根
+                    // 手指基本没动，就不是捏合。两指都离开起始点后才确认手势。
+                    var movedA = (a - _gestureAStart).Length();
+                    var movedB = (b - _gestureBStart).Length();
+                    if (movedA >= GestureMoveMin && movedB >= GestureMoveMin)
+                        _gestureConfirmed = true;
+
+                    if (now - _gestureStartTicks >= GestureConfirmMs && _gestureConfirmed)
+                        TryZoom(distance / _zoomBaselineDistance, distance);
+                }
+
+                if (_lastDistance > 1f && _gestureConfirmed)
+                    TryRotate(angle);
             }
             else
             {
-                // 单指画圈时，手掌/边缘偶尔会蹭出第二个触点；如果其中一根
-                // 手指基本没动，就不是捏合。两指都离开起始点后才确认手势。
-                var movedA = (a - _gestureAStart).Length();
-                var movedB = (b - _gestureBStart).Length();
-                if (movedA >= GestureMoveMin && movedB >= GestureMoveMin)
-                    _gestureConfirmed = true;
-
-                if (now - _gestureStartTicks >= GestureConfirmMs && _gestureConfirmed)
-                    TryZoom(distance / _zoomBaselineDistance, distance);
+                // 三指及以上只用于撤销；不拿最远两点做缩放/旋转，避免手掌
+                // 加两根手指也被当成捏合。
+                _zoomBaselineSet = false;
+                _gestureConfirmed = false;
             }
-
-            if (_lastDistance > 1f && _gestureConfirmed)
-                TryRotate(angle);
 
             _lastDistance = distance;
             _lastAngle = angle;
@@ -489,6 +545,21 @@ namespace OpenTabletDriver.Slim
             }
 
             return (a, b);
+        }
+
+        private static TouchPoint PickPalmPoint(List<TouchPoint> points, Dictionary<byte, float> moves)
+        {
+            if (points.Count < 2)
+                return points[0];
+
+            var first = points[0];
+            var second = points[1];
+            if (first.Size != second.Size)
+                return first.Size > second.Size ? first : second;
+
+            var firstMove = moves.GetValueOrDefault(first.TouchID, 0f);
+            var secondMove = moves.GetValueOrDefault(second.TouchID, 0f);
+            return firstMove <= secondMove ? first : second;
         }
 
         private void FinishSingle()
@@ -586,6 +657,7 @@ namespace OpenTabletDriver.Slim
             _singleHasPrev = false;
             _suppressSingleUntilClear = false;
             TouchMoveReset?.Invoke();
+            _lastPointPositions.Clear();
         }
 
         private void Undo()
