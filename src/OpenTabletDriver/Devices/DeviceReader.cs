@@ -177,6 +177,7 @@ namespace OpenTabletDriver.Devices
             }
             catch (Exception ex)
             {
+                WriteReadError(ex);
                 Log.Exception(ex);
 
                 string formattedTabletData = data != null ? Extensions.PrettyPrintHex(data) : "<null>";
@@ -348,6 +349,25 @@ namespace OpenTabletDriver.Devices
             _statMaxUs = 0;
             _statWindowTicks = now;
             _statCount = 0;
+        }
+
+        private static void WriteReadError(Exception ex)
+        {
+            try
+            {
+                var dir = Path.Combine(
+                    Environment.GetEnvironmentVariable("LOCALAPPDATA")
+                        ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "OTDWintab");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(
+                    Path.Combine(dir, "device-read-error.log"),
+                    $"{DateTime.Now:HH:mm:ss.fff}{Environment.NewLine}{ex}{Environment.NewLine}");
+            }
+            catch
+            {
+                // Diagnostics must never break the read loop.
+            }
         }
 
         protected virtual void OnReport(T report) => Report?.Invoke(this, report);

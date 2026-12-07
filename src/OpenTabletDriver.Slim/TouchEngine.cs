@@ -88,6 +88,7 @@ namespace OpenTabletDriver.Slim
         private long _gestureStartTicks;
         private bool _gestureConfirmed;
         private long _lastTouchLogTicks;
+        private long _lastRawTouchLogTicks;
         private long _lastZoomAt;
         private long _lastRotateAt;
         private long _lastUndoAt;
@@ -368,6 +369,24 @@ namespace OpenTabletDriver.Slim
                 if (_lastPointPositions.TryGetValue(point.TouchID, out var previous))
                     moves[point.TouchID] = (point.Position - previous).Length();
                 _lastPointPositions[point.TouchID] = point.Position;
+            }
+
+            // 诊断：记录过滤前的原始触点（包括 n=1），用来判断“中间不动”
+            // 是硬件没报点，还是被手掌/双指过滤掉了。正常使用每 250ms 最多一行。
+            var rawNow = Environment.TickCount64;
+            if (rawNow - _lastRawTouchLogTicks >= 250)
+            {
+                var rawDetail = new List<string>();
+                foreach (var point in report.Touches)
+                {
+                    if (point != null)
+                        rawDetail.Add($"id={point.TouchID} size={point.Size} x={point.Position.X:0} y={point.Position.Y:0}");
+                }
+                if (rawDetail.Count > 0)
+                {
+                    Log.Write(nameof(TouchEngine), $"触摸原始 n={rawDetail.Count} {string.Join(" | ", rawDetail)}", LogLevel.Debug);
+                    _lastRawTouchLogTicks = rawNow;
+                }
             }
 
             var points = new List<TouchPoint>(5);
