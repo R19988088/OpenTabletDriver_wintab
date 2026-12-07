@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Numerics;
 using OpenTabletDriver.Plugin;
 using OpenTabletDriver.Plugin.Attributes;
@@ -88,7 +89,29 @@ namespace OpenTabletDriver.Wintab
             if (deviceReport is ITouchReport)
                 return;
 
-            base.Read(deviceReport);
+            try
+            {
+                base.Read(deviceReport);
+            }
+            catch (Exception ex)
+            {
+                // 诊断用：核心 Device 只记录 ex.Message，丢失堆栈；这里留完整 ToString。
+                try
+                {
+                    var dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "OTDWintab");
+                    Directory.CreateDirectory(dir);
+                    File.AppendAllText(
+                        Path.Combine(dir, "wintab-read-error.log"),
+                        $"{DateTime.Now:HH:mm:ss.fff} {deviceReport?.GetType().Name}{Environment.NewLine}{ex}{Environment.NewLine}");
+                }
+                catch
+                {
+                    // 诊断写盘失败不能影响重抛
+                }
+                throw;
+            }
         }
 
         // Counters behind the once-per-second STAT line. Cheap atomics-free fields: Read runs
