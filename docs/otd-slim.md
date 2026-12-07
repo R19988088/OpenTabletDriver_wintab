@@ -1092,8 +1092,11 @@ lcSysOrg/lcSysExt`）决定，改设备轴对它的位置显示毫无作用—�
    - `0x21/0xD2` 只走 `TouchEngine`，`WintabOutputMode.Read` 对 `ITouchReport` 直接返回，
      不再进笔的 `base.Read` / `WintabPointer.Flush`；否则没有笔位置时 `Flush` 会抛
      `IndexOutOfRangeException`，把读取线程打断并反复重绑设备。
-   - 单指：触摸坐标按 `Touch.MaxX/MaxY → Digitizer.MaxX/MaxY → TransformationMatrix`
-     映射到屏幕，移动 `WindowsPointer`；轻点 ≤250ms 且位移 ≤30 个触摸单位发一次左键。
+   - 单指：默认走鼠标式相对移动。触摸增量按 `Touch.MaxX/MaxY → Digitizer.MaxX/MaxY`
+     → `Vector2.TransformNormal(TransformationMatrix)` 映射成屏幕增量，叠加
+     `GetCursorPos` 当前光标；抬指重按可继续，不会卡在屏幕边缘。输入页关掉“单指鼠标式移动”
+     后切回点对点绝对映射：`Touch.MaxX/MaxY → Digitizer → TransformationMatrix` 后直接
+     `WindowsPointer.SetPosition`。轻点 ≤250ms 且位移 ≤30 个触摸单位发一次左键。
      二指手势期间抑制单指点击；笔在 250ms 内有过报文时也不接管单指。
    - 注入全部排到 `OTD Touch Actions` 后台线程，`Feed()` 只做状态计算，绝不因为 SendInput
      卡住而拖慢笔（`Feed` 和笔的报文在同一个设备读取线程上，v32 的死实例事故就是这个线程被占满）。

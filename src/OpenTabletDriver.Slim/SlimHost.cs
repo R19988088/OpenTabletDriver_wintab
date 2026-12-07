@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTabletDriver.Plugin;
@@ -73,6 +74,7 @@ namespace OpenTabletDriver.Slim
             // 环的开关 / 功能就在按键页那份配置里，喂同一个实例，界面一改立刻生效
             Touch.Buttons = Buttons;
             Touch.TouchMove = MoveTouchPointer;
+            Touch.TouchMoveRelative = MoveTouchPointerRelative;
             Touch.TouchClick = ClickTouchPointer;
 
             // 睡眠唤醒 / 拔插 / 无线断链都会让 HID 设备列表抖动：
@@ -251,6 +253,42 @@ namespace OpenTabletDriver.Slim
 
             _pointer.SetPosition(screen);
             _pointer.Flush();
+        }
+
+        /// <summary>
+        /// 单指相对移动（鼠标/触控板式）：把触摸坐标增量映射到屏幕增量，
+        /// 再叠加当前光标位置。和绝对模式不同，手指到触摸区边缘不会把光标
+        /// 永久钉在屏幕右/下边缘；抬指重新从中间按下即可继续。
+        /// </summary>
+        public void MoveTouchPointerRelative(Vector2 delta)
+        {
+            if (_outputMode is null || _pointer is null || delta.LengthSquared() < 0.0001f)
+                return;
+
+            var spec = _driver.Tablets.FirstOrDefault()?.Properties.Specifications;
+            if (spec?.Touch is null || spec.Digitizer is null)
+                return;
+
+            var rawDelta = new Vector2(
+                delta.X / spec.Touch.MaxX * spec.Digitizer.MaxX,
+                delta.Y / spec.Touch.MaxY * spec.Digitizer.MaxY);
+            var screenDelta = Vector2.TransformNormal(rawDelta, _outputMode.TransformationMatrix);
+
+            if (!GetCursorPos(out var current))
+                return;
+
+            _pointer.SetPosition(new Vector2(current.X + screenDelta.X, current.Y + screenDelta.Y));
+            _pointer.Flush();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out NativePoint point);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
         }
 
         private void ClickTouchPointer()

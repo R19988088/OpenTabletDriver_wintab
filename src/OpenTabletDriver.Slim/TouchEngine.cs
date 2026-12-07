@@ -86,10 +86,15 @@ namespace OpenTabletDriver.Slim
         private bool _suppressSingleUntilClear;
         private long _singleStartTicks;
         private Vector2 _singleStart;
+        private Vector2 _singlePrev;
+        private bool _singleHasPrev;
         private long _lastPenTicks;
 
         /// <summary>单指移动：参数是 0x21 报文里的触摸坐标（0..8959 / 0..5919）。</summary>
         public Action<Vector2>? TouchMove { get; set; }
+
+        /// <summary>单指相对移动：参数是相对上一包的触摸坐标增量。</summary>
+        public Action<Vector2>? TouchMoveRelative { get; set; }
 
         /// <summary>单指轻点：由 SlimHost 注入一次左键按下/抬起。</summary>
         public Action? TouchClick { get; set; }
@@ -368,13 +373,21 @@ namespace OpenTabletDriver.Slim
                     _singleMoved = false;
                     _singleStart = touch;
                     _singleStartTicks = now;
+                    _singleHasPrev = false;
                 }
                 else if ((touch - _singleStart).Length() > 30f)
                 {
                     _singleMoved = true;
                 }
 
-                TouchMove?.Invoke(touch);
+                var delta = _singleHasPrev ? touch - _singlePrev : Vector2.Zero;
+                _singlePrev = touch;
+                _singleHasPrev = true;
+
+                if (_config.TouchMouseMode)
+                    TouchMoveRelative?.Invoke(delta);
+                else
+                    TouchMove?.Invoke(touch);
                 return;
             }
 
@@ -447,6 +460,7 @@ namespace OpenTabletDriver.Slim
                 Environment.TickCount64 - _singleStartTicks <= 250;
             _singleActive = false;
             _singleMoved = false;
+            _singleHasPrev = false;
 
             if (click)
                 TouchClick?.Invoke();
@@ -527,6 +541,7 @@ namespace OpenTabletDriver.Slim
             _zoomBaselineSet = false;
             _singleActive = false;
             _singleMoved = false;
+            _singleHasPrev = false;
             _suppressSingleUntilClear = false;
         }
 

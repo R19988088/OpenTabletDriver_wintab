@@ -40,6 +40,13 @@ namespace OpenTabletDriver.Slim
         /// </summary>
         public bool TouchZoomInvert { get; set; }
 
+        /// <summary>
+        /// 单指触摸移动方式：true = 像鼠标/触控板一样相对移动，false = 点对点绝对映射。
+        /// 默认相对：绝对映射在手指走到触摸区边缘时会一直停在屏幕右/下边缘，
+        /// 相对模式可以把手指抬起来重新从中间开始，不会卡边。
+        /// </summary>
+        public bool TouchMouseMode { get; set; } = true;
+
         private static string FilePath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "OTDWintab",

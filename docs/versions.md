@@ -669,3 +669,18 @@ OTD 侧同时确认：`%LOCALAPPDATA%\OTDWintab\otd-wintab-17992.log` 在触摸�
 **待现场确认**：手掌阈值 2000 是按这台 PTH-660 的实测面积定的；如果用户手掌面积
 落在 2000 以下，或手指按压面积超过 2000，需要按实际日志再调。
 
+## v57（2026-12-07）：单指增加鼠标式相对移动，默认不再卡屏幕边缘
+
+**用户报告**：单指移动有点对点/鼠标式两种状态；当前绝对映射很容易卡在屏幕右边。
+
+**改动**：
+
+- `FeelConfig.TouchMouseMode` 默认 `true`：单指按**相对移动**处理，触摸坐标增量先按
+  `Touch.MaxX/MaxY → Digitizer.MaxX/MaxY` 换算，再用 `Vector2.TransformNormal` 套
+  `TransformationMatrix`，叠加 `GetCursorPos` 读到的当前光标位置；手指到触摸区边缘不会
+  再把光标永久钉在屏幕右/下边缘，抬指重按即可继续。
+- 「输入」页加“单指鼠标式移动（关=点对点）”开关；关掉后回到 v55 的绝对映射
+  `TouchMove`，点对点直接落到触摸位置。
+- `TouchEngine` 在单指分支按 `TouchMouseMode` 二选一：相对模式发 `TouchMoveRelative`
+  增量，绝对模式发 `TouchMove` 坐标；轻点左键逻辑不变。
+

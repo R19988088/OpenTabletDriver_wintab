@@ -43,8 +43,8 @@ namespace OpenTabletDriver.Slim
 
             RowDefinitions = new RowDefinitions(
                 "Auto,Auto,Auto,Auto,Auto,Auto,Auto," +      // 0..6 压力相关
-                "Auto,Auto,Auto,Auto,Auto,Auto," +           // 7..12 触摸控制
-                "*");                                        // 13 起余量
+                "Auto,Auto,Auto,Auto,Auto,Auto,Auto," +      // 7..13 触摸控制
+                "*");                                        // 14 起余量
             ColumnDefinitions = new ColumnDefinitions("*,Auto");
             Margin = new Thickness(0);
 
@@ -98,12 +98,14 @@ namespace OpenTabletDriver.Slim
                 value => { _config.TouchZoom = value; _config.Save(); }, 10);
             AddToggleRow("反转缩放方向（张开=缩小）", _config.TouchZoomInvert,
                 value => { _config.TouchZoomInvert = value; _config.Save(); }, 11);
+            AddToggleRow("单指鼠标式移动（关=点对点）", _config.TouchMouseMode,
+                value => { _config.TouchMouseMode = value; _config.Save(); }, 12);
 
             _touchStatus.FontSize = 11;
             _touchStatus.Foreground = Palette.InkDimBrush;
             _touchStatus.TextWrapping = TextWrapping.Wrap;
             _touchStatus.Margin = new Thickness(0, 8, 0, 4);
-            SetRow(_touchStatus, 12);
+            SetRow(_touchStatus, 13);
             SetColumnSpan(_touchStatus, 2);
             Children.Add(_touchStatus);
 
