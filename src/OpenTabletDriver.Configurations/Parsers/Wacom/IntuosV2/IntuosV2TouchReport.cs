@@ -36,6 +36,8 @@ namespace OpenTabletDriver.Configurations.Parsers.Wacom.IntuosV2
                             X = Unsafe.ReadUnaligned<ushort>(ref report[2 + offset]),
                             Y = Unsafe.ReadUnaligned<ushort>(ref report[4 + offset]),
                         },
+                        // 最后 2 字节是接触面积/压力；手掌明显大于手指，留给 TouchEngine 剔除。
+                        Size = Unsafe.ReadUnaligned<ushort>(ref report[6 + offset]),
                     };
                 }
             }

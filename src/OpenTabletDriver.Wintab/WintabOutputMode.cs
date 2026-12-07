@@ -6,6 +6,7 @@ using OpenTabletDriver.Plugin.DependencyInjection;
 using OpenTabletDriver.Plugin.Output;
 using OpenTabletDriver.Plugin.Platform.Pointer;
 using OpenTabletDriver.Plugin.Tablet;
+using OpenTabletDriver.Plugin.Tablet.Touch;
 
 namespace OpenTabletDriver.Wintab
 {
@@ -79,6 +80,13 @@ namespace OpenTabletDriver.Wintab
             {
                 // 手势侧出错不影响输出
             }
+
+            // 0x21/0xD2 只走 TouchEngine，不进笔的 Wintab 管线：
+            // 触摸不是 ITabletReport，硬走 base.Read 会让 WintabPointer 在
+            // 没有笔位置时也 Flush，现场会抛出 IndexOutOfRangeException 并把
+            // 设备读取线程打断（表现为板子反复“重新绑定”）。
+            if (deviceReport is ITouchReport)
+                return;
 
             base.Read(deviceReport);
         }

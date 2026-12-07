@@ -37,6 +37,10 @@ namespace OpenTabletDriver.Slim
         private const float ZoomMinDistance = 24f;
         private const long ZoomCooldownMs = 90;
 
+        // PTH-660 0x21 触点末尾的面积/压力字：手掌约 4500–5200，手指约 500–1100。
+        // 取 2000 做分界；没有 Size 字段的解析器（0）不受影响。
+        private const ushort PalmSizeThreshold = 2000;
+
         // 旋转：两指连线角度变化 ≥ 12° 才发一次，两次之间至少隔 350ms。
         private const float RotateFireDegrees = 12f;
         private const long RotateCooldownMs = 350;
@@ -332,7 +336,7 @@ namespace OpenTabletDriver.Slim
             var points = new List<TouchPoint>(5);
             foreach (var point in report.Touches)
             {
-                if (point != null)
+                if (point != null && point.Size <= PalmSizeThreshold)
                     points.Add(point);
             }
 
@@ -374,8 +378,9 @@ namespace OpenTabletDriver.Slim
                 return;
             }
 
-            // 二指以上：取消单指点击，进入手势；多出来的触点（手掌/边缘）
-            // 不参与两指距离，只有恰好两指时才做缩放/旋转。
+            // 二指以上：取消单指点击，进入手势。0x21 里多出来的触点常常是
+            // 手掌/边缘，不能因为“不是恰好两指”就把整次捏合丢掉；取距离最远的
+            // 两个触点做缩放/旋转，其余触点只参与三指撤销计数。
             if (_singleActive)
             {
                 _singleActive = false;
@@ -386,16 +391,7 @@ namespace OpenTabletDriver.Slim
             if (points.Count > _gesturePoints)
                 _gesturePoints = points.Count;
 
-            if (points.Count != 2)
-            {
-                _lastDistance = 0f;
-                _lastAngle = 0f;
-                _zoomBaselineSet = false;
-                return;
-            }
-
-            var a = points[0].Position;
-            var b = points[1].Position;
+            var (a, b) = PickGesturePair(points);
             var dx = b.X - a.X;
             var dy = b.Y - a.Y;
             var distance = MathF.Sqrt(dx * dx + dy * dy);
@@ -416,6 +412,33 @@ namespace OpenTabletDriver.Slim
 
             _lastDistance = distance;
             _lastAngle = angle;
+        }
+
+        private static (Vector2 A, Vector2 B) PickGesturePair(List<TouchPoint> points)
+        {
+            var a = points[0].Position;
+            var b = points[1].Position;
+            if (points.Count == 2)
+                return (a, b);
+
+            var best = -1f;
+            for (var i = 0; i < points.Count; i++)
+            {
+                for (var j = i + 1; j < points.Count; j++)
+                {
+                    var pa = points[i].Position;
+                    var pb = points[j].Position;
+                    var distance = (pb - pa).LengthSquared();
+                    if (distance > best)
+                    {
+                        best = distance;
+                        a = pa;
+                        b = pb;
+                    }
+                }
+            }
+
+            return (a, b);
         }
 
         private void FinishSingle()
@@ -443,12 +466,14 @@ namespace OpenTabletDriver.Slim
             if (ratio >= 1f + ZoomStepRatio)
             {
                 Zoom(true);
+                _gestureFired = true;
                 _zoomBaselineDistance = distance;
                 _lastZoomAt = now;
             }
             else if (ratio <= 1f - ZoomStepRatio)
             {
                 Zoom(false);
+                _gestureFired = true;
                 _zoomBaselineDistance = distance;
                 _lastZoomAt = now;
             }
@@ -470,6 +495,7 @@ namespace OpenTabletDriver.Slim
                 return;
 
             Rotate(delta > 0f);
+            _gestureFired = true;
             _lastRotateAt = now;
         }
 
