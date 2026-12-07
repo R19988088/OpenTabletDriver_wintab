@@ -21,10 +21,17 @@ namespace OpenTabletDriver.Slim
     ///   3. 再补杀三轮，每轮间隔 300ms
     ///   4. 回读 HKLM\...\Services\&lt;服务&gt;\Start，确认 = 4（Disabled）
     ///
-    /// 只动用户态服务（Type &amp; 0x30 为 0x10/0x20 的那些），不碰内核驱动
-    /// （WacomPen / WacHidRouterPro / wacomrouterfilter），否则笔本身会一起掉。
+    /// 但只停用户态服务还不够。Wacom 驱动装回来以后，它的 HID 路由驱动
+    /// （wachidrouter_pro.inf）和过滤驱动（wacomrouterfilter.inf）会把 MI_00/MI_02
+    /// 重新绑走：OTD 看到的是 193 字节的输入报告，SetFeature(02-02) 也会被拦，
+    /// 检测直接失败，表现就是"接管完板子断开"。所以接管时必须把这两个驱动包
+    /// 从驱动库里卸掉（整包先导出留底），接口才会落回微软的 input.inf
+    /// （192 字节、SetFeature 能过）；恢复时再把留底的包原样装回去。
+    /// 内核服务 WacomPen 本身不碰，笔仍由本程序读。
     ///
     /// 原始 Start 值写在 data\wacom-state.ini（"服务名=Start数值"），恢复时按它写回。
+    /// 驱动包留底在 data\wacom-driver-backup\，恢复时装回 wachidrouter_pro.inf
+    /// 和 wacomrouterfilter.inf。
     /// 所有需要管理员权限的步骤都塞进一个提权 PowerShell 里一次跑完，只弹一次 UAC。
     /// </summary>
     public static class WacomControl
@@ -45,6 +52,13 @@ namespace OpenTabletDriver.Slim
         public static string DllBackup =>
             Path.Combine(AppContext.BaseDirectory, "data", "Wintab32-before-wacom-takeover.dll");
 
+        /// <summary>
+        /// 接管时从驱动库导出的 Wacom HID 路由/过滤驱动包（wachidrouter_pro.inf /
+        /// wacomrouterfilter.inf）。恢复时按这里的 INF 原样装回。
+        /// </summary>
+        public static string DriverBackupDir =>
+            Path.Combine(AppContext.BaseDirectory, "data", "wacom-driver-backup");
+
         private static string SystemDll =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "Wintab32.dll");
 
@@ -63,6 +77,10 @@ namespace OpenTabletDriver.Slim
 
             var saved = SavedStart();
             parts.Add(saved == null ? "接管记录：无" : $"接管记录：原始 Start={saved.Value}");
+
+            parts.Add(File.Exists(Path.Combine(DriverBackupDir, "wachidrouter_pro.inf"))
+                ? "Wacom 驱动：有接管留底"
+                : "Wacom 驱动：无留底");
 
             parts.Add(DescribeDll());
 
@@ -91,15 +109,19 @@ namespace OpenTabletDriver.Slim
             // 随包 shim 缺了就先用内嵌那份释放出来，接管时要拿它覆盖 System32
             WintabSetup.EnsureLocal();
 
-            var text = RunElevated(TakeoverScript(), "otd-wacom-takeover");
+            var helper = HelperClient.Call("wacom-takeover", 45000);
+            var text = helper.Reached
+                ? (helper.Detail.Length > 0 ? helper.Detail : helper.Message)
+                : RunElevated(TakeoverScript(), "otd-wacom-takeover");
             if (string.IsNullOrWhiteSpace(text))
                 return "接管失败：没有拿到执行结果（UAC 可能被拒绝，或被安全软件拦下）。";
 
             var served = text.Contains("DONE OK");
             var dll = text.Contains("DLL OURS");
-            var verdict = served && dll
-                ? "接管完成：服务已禁用、进程已清、Wintab32.dll 已换成本程序的。"
-                : "接管未完成，看下面哪一步没成。";
+            var dev = text.Contains("DEV OK");
+            var verdict = served && dll && dev
+                ? "接管完成：服务已禁用、进程已清、Wacom 驱动已让开、Wintab32.dll 已换成本程序的。"
+                : "接管未完成，看下面哪一步没成（DEV FAIL 表示板子还绑在 Wacom 驱动上）。";
 
             return verdict + Environment.NewLine + text.Trim();
         }
@@ -107,17 +129,23 @@ namespace OpenTabletDriver.Slim
         /// <summary>按 data\wacom-state.ini 把服务写回去并启动，并把接管前的 Wintab32.dll 还回去。</summary>
         public static string Restore()
         {
-            var text = RunElevated(RestoreScript(), "otd-wacom-restore");
+            var helper = HelperClient.Call("wacom-restore", 45000);
+            var text = helper.Reached
+                ? (helper.Detail.Length > 0 ? helper.Detail : helper.Message)
+                : RunElevated(RestoreScript(), "otd-wacom-restore");
             if (string.IsNullOrWhiteSpace(text))
                 return "恢复失败：没有拿到执行结果（UAC 可能被拒绝，或被安全软件拦下）。";
 
             var served = text.Contains("DONE OK");
             var dll = text.Contains("DLL RESTORED");
-            var verdict = served && dll
-                ? "恢复完成：服务已按原值启动，Wintab32.dll 已还原为接管前那份。"
-                : served && text.Contains("DLL NO-BACKUP")
-                    ? "服务已恢复；Wintab32.dll 没有留底（接管前就已换成本程序 shim，机器上没有 Wacom 原版），保持现状。"
-                    : "恢复未完成，看下面哪一步没成。";
+            var dev = text.Contains("DEV RESTORED");
+            var verdict = served && dll && dev
+                ? "恢复完成：Wacom 驱动已装回、服务已按原值启动、Wintab32.dll 已还原为接管前那份。"
+                : served && text.Contains("DEV NO-BACKUP")
+                    ? "服务与 DLL 已恢复，但没有 Wacom 驱动留底，板子仍由本程序接管；要回 Wacom 请重装 Wacom 驱动。"
+                    : served && text.Contains("DLL NO-BACKUP")
+                        ? "服务已恢复；Wintab32.dll 没有留底（接管前就已换成本程序 shim，机器上没有 Wacom 原版），保持现状。"
+                        : "恢复未完成，看下面哪一步没成。";
 
             return verdict + Environment.NewLine + text.Trim();
         }
@@ -233,6 +261,7 @@ namespace OpenTabletDriver.Slim
             var state = StateFile;
             var shim = WintabSetup.LocalDll;
             var backup = DllBackup;
+            var driverDir = DriverBackupDir;
 
             return $$"""
                 $svc = '{{ServiceName}}'
@@ -240,6 +269,7 @@ namespace OpenTabletDriver.Slim
                 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svc
                 $shim = '{{Escape(shim)}}'
                 $backup = '{{Escape(backup)}}'
+                $driverDir = '{{Escape(driverDir)}}'
                 $sys = Join-Path $env:SystemRoot 'System32\Wintab32.dll'
                 $lines = @()
 
@@ -256,10 +286,20 @@ namespace OpenTabletDriver.Slim
                 # 2. 禁服务 + 停服务（原始值只在第一次接管时落盘）
                 $orig = (Get-ItemProperty -LiteralPath $key -Name Start).Start
                 $lines += 'ORIG ' + $orig
-                if (-not (Test-Path -LiteralPath $state)) {
-                    # 之前已经被手工禁过（Start 已经是 4）时不能把 4 当成"原始值"记下来，
-                    # 否则"恢复"会把服务一直留在禁用状态；Wacom 驱动的出厂默认是 2（自动）。
-                    $record = $(if ($orig -eq 4) { 2 } else { $orig })
+                $saved = $null
+                if (Test-Path -LiteralPath $state) {
+                    $line = Get-Content -LiteralPath $state |
+                        Where-Object { $_ -match '^\s*[^=]+=\s*\d+\s*$' } |
+                        Select-Object -First 1
+                    if ($line) { $saved = [int]($line.Split('=')[1].Trim()) }
+                }
+                # 当前不是 4：以当前值为准（Wacom 刚装回来，之前那份 4 的记录已经过期）。
+                # 当前是 4：只有没记录、或记录本身也是 4（上次接管时误记的），才按出厂默认 2 记，
+                # 否则"恢复"会把服务一直留在禁用状态。
+                $record = $null
+                if ($orig -ne 4) { $record = $orig }
+                elseif ($saved -eq $null -or $saved -eq 4) { $record = 2 }
+                if ($record -ne $null -and ($saved -eq $null -or $saved -ne $record)) {
                     $lines += 'RECORD ' + $record
                     $dir = Split-Path -Parent $state
                     if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
@@ -280,7 +320,45 @@ namespace OpenTabletDriver.Slim
                     $procs | Stop-Process -Force
                 }
 
-                # 4. Wintab32.dll：先把"不是本程序的"那份留底，再换成我们的 shim
+                # 4. Wacom HID 路由/过滤驱动：装回来的 Wacom 驱动会把 MI_00/MI_02 绑走，
+                #    导致 193 字节输入报告、SetFeature 被拦。整包导出留底后从驱动库卸掉，
+                #    接口才会落回微软的 input.inf（192 字节、能 SetFeature）。
+                New-Item -ItemType Directory -Force -Path $driverDir | Out-Null
+                $drvRemoved = 0
+                $drvFail = @()
+                $infDir = Join-Path $env:SystemRoot 'INF'
+                foreach ($token in @('wachidrouter','wacomrouterfilter','wacom_intuos_pro_m')) {
+                    $found = @()
+                    Get-ChildItem -LiteralPath $infDir -Filter 'oem*.inf' -ErrorAction SilentlyContinue | ForEach-Object {
+                        $head = Get-Content -LiteralPath $_.FullName -TotalCount 40 -ErrorAction SilentlyContinue
+                        if (($head -join "`n").IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                            $found += $_.Name
+                        }
+                    }
+                    foreach ($oem in @($found | Sort-Object -Unique)) {
+                        $export = (& pnputil /export-driver $oem $driverDir) 2>&1 | Out-String
+                        $lines += 'DRV EXPORT ' + $oem + ' ' + $export.Trim()
+                        $delete = (& pnputil /delete-driver $oem /uninstall /force) 2>&1 | Out-String
+                        $lines += 'DRV DELETE ' + $oem + ' ' + $delete.Trim()
+                        if (Test-Path -LiteralPath (Join-Path $infDir $oem)) { $drvFail += $oem } else { $drvRemoved++ }
+                    }
+                }
+                if ($drvRemoved -gt 0) {
+                    $out = (& pnputil /scan-devices) 2>&1 | Out-String
+                    $lines += 'DRV SCAN ' + $out.Trim()
+                }
+                $leftRouter = @()
+                Get-ChildItem -LiteralPath $infDir -Filter 'oem*.inf' -ErrorAction SilentlyContinue | ForEach-Object {
+                    $head = Get-Content -LiteralPath $_.FullName -TotalCount 40 -ErrorAction SilentlyContinue
+                    $text = $head -join "`n"
+                    if ($text.IndexOf('wachidrouter', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        $text.IndexOf('wacomrouterfilter', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $leftRouter += $_.Name
+                    }
+                }
+                $lines += $(if ($drvFail.Count -eq 0 -and $leftRouter.Count -eq 0) { 'DEV OK' } else { 'DEV FAIL ' + (($drvFail + $leftRouter) -join ',') })
+
+                # 5. Wintab32.dll：先把"不是本程序的"那份留底，再换成我们的 shim
                 if (Test-Path -LiteralPath $shim) {
                     $shimHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $shim).Hash
                     if (Test-Path -LiteralPath $sys) {
@@ -311,7 +389,7 @@ namespace OpenTabletDriver.Slim
                     $lines += 'DLL NO-SHIM'
                 }
 
-                # 5. 回读 Start 确认
+                # 6. 回读 Start 确认
                 $now = (Get-ItemProperty -LiteralPath $key -Name Start).Start
                 $lines += 'START ' + $now
                 $left = @(Get-WacomProc).Count
@@ -327,14 +405,42 @@ namespace OpenTabletDriver.Slim
             var log = LogPath("otd-wacom-restore");
             var state = StateFile;
             var backup = DllBackup;
+            var driverDir = DriverBackupDir;
 
             return $$"""
                 $svc = '{{ServiceName}}'
                 $state = '{{Escape(state)}}'
                 $backup = '{{Escape(backup)}}'
+                $driverDir = '{{Escape(driverDir)}}'
                 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svc
                 $sys = Join-Path $env:SystemRoot 'System32\Wintab32.dll'
                 $lines = @()
+
+                # 0. 先把接管时导出留底的 Wacom HID 路由/过滤驱动装回去。
+                #    设备不回到 Wacom 手里，Wacom 服务起来也认不到笔。
+                $added = 0
+                foreach ($name in @('wachidrouter_pro.inf','wacomrouterfilter.inf')) {
+                    $path = Join-Path $driverDir $name
+                    if (Test-Path -LiteralPath $path) {
+                        $out = (& pnputil /add-driver $path /install) 2>&1 | Out-String
+                        $lines += 'DRV ADD ' + $name + ' ' + $out.Trim()
+                        $added++
+                    } else {
+                        $lines += 'DRV NO-BACKUP ' + $name
+                    }
+                }
+                if ($added -gt 0) {
+                    $out = (& pnputil /scan-devices) 2>&1 | Out-String
+                    $lines += 'DRV SCAN ' + $out.Trim()
+                }
+                $wacomBack = @()
+                Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'INF') -Filter 'oem*.inf' -ErrorAction SilentlyContinue | ForEach-Object {
+                    $head = Get-Content -LiteralPath $_.FullName -TotalCount 40 -ErrorAction SilentlyContinue
+                    if (($head -join "`n").IndexOf('wachidrouter', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $wacomBack += $_.Name
+                    }
+                }
+                $lines += $(if ($wacomBack.Count -gt 0) { 'DEV RESTORED' } else { 'DEV NO-BACKUP' })
 
                 # 1. 服务按接管前的 Start 值写回去并启起来
                 $start = 2
@@ -346,7 +452,16 @@ namespace OpenTabletDriver.Slim
                 }
                 $lines += 'RESTORE start=' + $start
 
-                $out = (& sc.exe config $svc start= $start) 2>&1 | Out-String
+                # sc.exe 的 start= 只认 boot/system/auto/demand/disabled，不认数字
+                $startName = switch ($start) {
+                    0 { 'boot' }
+                    1 { 'system' }
+                    2 { 'auto' }
+                    3 { 'demand' }
+                    4 { 'disabled' }
+                    default { 'auto' }
+                }
+                $out = (& sc.exe config $svc start= $startName) 2>&1 | Out-String
                 $lines += 'CFG ' + $out.Trim()
                 $out = (& sc.exe start $svc) 2>&1 | Out-String
                 $lines += 'RUN ' + $out.Trim()

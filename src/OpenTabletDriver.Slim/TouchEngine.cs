@@ -47,6 +47,12 @@ namespace OpenTabletDriver.Slim
         private FeelConfig _config = FeelConfig.Load();
         private long _configTick = Environment.TickCount64;
 
+        /// <summary>
+        /// 按键页的配置（环开关 + 环功能 + 8 个 ExpressKey 的动作）。
+        /// SlimHost 会把它注入成和界面同一个实例，所以界面一改这里立刻生效。
+        /// </summary>
+        private ButtonsConfig _buttons = ButtonsConfig.Load();
+
         // 环：上一次读到的绝对位置，以及没攒够一格的余量
         private int? _lastRing;
         private double _wheelAccum;
@@ -95,6 +101,13 @@ namespace OpenTabletDriver.Slim
                 Priority = ThreadPriority.BelowNormal
             };
             _worker.Start();
+        }
+
+        /// <summary>按键页那份配置（环的开关和功能由它决定）。</summary>
+        public ButtonsConfig Buttons
+        {
+            get => _buttons;
+            set => _buttons = value;
         }
 
         private void Pump()
@@ -206,23 +219,54 @@ namespace OpenTabletDriver.Slim
                 {
                     _wheelAccum += delta;
 
+                    // 环关着的时候不攒格，免得刚打开就"补发"一串滚轮
+                    if (!_buttons.RingEnabled)
+                        _wheelAccum = 0;
+
                     while (_wheelAccum >= RingUnitsPerNotch)
                     {
                         _wheelAccum -= RingUnitsPerNotch;
-                        Post(() => HotkeyEngine.Wheel(-120));
-                        LastAction = "环→下滚";
+                        FireRing(-1);
                     }
 
                     while (_wheelAccum <= -RingUnitsPerNotch)
                     {
                         _wheelAccum += RingUnitsPerNotch;
-                        Post(() => HotkeyEngine.Wheel(120));
-                        LastAction = "环→上滚";
+                        FireRing(1);
                     }
                 }
             }
 
             _lastRing = current;
+        }
+
+        /// <summary>
+        /// 环转过一格要做什么，由按键页选的 RingFunction 决定：
+        /// 滚轮 = ±1 格滚轮、缩放 = Ctrl +/−、旋转 = Ctrl+Alt+左右、无 = 不注入。
+        /// step &gt; 0 是逆时针（往上滚 / 放大 / 顺时针转）。
+        /// </summary>
+        private void FireRing(int step)
+        {
+            if (!_buttons.RingEnabled)
+                return;
+
+            switch (_buttons.RingFunction)
+            {
+                case "缩放":
+                    Zoom(step > 0);
+                    break;
+                case "旋转":
+                    Rotate(step > 0);
+                    break;
+                case "无":
+                    LastAction = "环→无动作";
+                    break;
+                default: // 滚轮
+                    var delta = step > 0 ? 120 : -120;
+                    Post(() => HotkeyEngine.Wheel(delta));
+                    LastAction = step > 0 ? "环→上滚" : "环→下滚";
+                    break;
+            }
         }
 
         private void HandleTouch(ITouchReport report)

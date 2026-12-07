@@ -11,7 +11,10 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <!-- 普通权限启动：双击/开机自启都不弹 UAC。
+             真正需要管理员的几件事（写 System32、动 Wacom 服务、清高权限残留实例）
+             交给 OtdHelper 服务按需代办，见 docs/privileged-helper.md -->
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

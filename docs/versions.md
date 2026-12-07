@@ -15,6 +15,20 @@
   - `OpenTabletDriver.Slim.exe` —— 是 **v34**（SHA `D8E107F38F06…`）
   - `OpenTabletDriver.Slim.v32.exe.bak` —— 是 **v32** 的备份（原名 `OpenTabletDriver.Slim.exe-`，SHA `EC246326D35038…`，与 `release/v32` 完全一致）
 
+## 一之二、v45（特权助手版，2026-11-26）
+
+`dist-v45-helper/`：主程序改成 `asInvoker`（启动零 UAC），特权操作交给 `helper\OtdHelper.exe` 服务代办。
+设计、安全边界和验证记录写在 [privileged-helper.md](privileged-helper.md)。
+
+| 项目 | 值 |
+|---|---|
+| `OpenTabletDriver.Slim.exe` | 45,448,992 字节（单文件，natives 内嵌） |
+| `helper\OtdHelper.exe` | self-contained 裁剪，18.5 MB / 42 文件 |
+| manifest | `asInvoker`（已验证发布产物里没有 `requireAdministrator`） |
+| 整包 | 46 文件 / 61.8 MB |
+| 首次安装 | `install-helper.cmd`（**只这一次**要 UAC，用键盘过） |
+
+
 ## 二、两个主力版本的共同已知问题
 
 **SAI 2 窗口定位偏下**
@@ -238,3 +252,322 @@ git -C "E:\000 app\OpenTabletDriver\_archive" checkout v33
 笔动的时候才更新，所以静止时读到 0 是正常的。
 
 当前版本：exe `A63FCAEAEA`（46,961,416 字节），shim x64 `0C8EC0EB48`、x86 `8D860CCF5C`。
+### 7.11 满载时"笔卡、鼠标不卡"（2026-11-26，v46）
+
+现象：CPU 占用高（编译、渲染、游戏后台）时笔明显跳格，同一时刻物理鼠标顺滑。
+
+机理：鼠标走内核的原始输入线程，用户态再忙也压不倒它；我们的链路是用户态线程——
+HID 读线程（`DeviceReader.Main`）、按键管线、`WindowsPointer` 的注入线程。
+以前读线程只设了 `ThreadPriority.AboveNormal`，那是"相对优先级"：整机 CPU 打满时
+照样排不上队，报文被压成 20–40ms 一包，看起来就是笔跳。
+顺带两个放大器：`PenButtonPipeline.PenTrace` 默认每次报文同步写盘（0.38ms/包），
+以及全堆 GC 停顿。
+
+改法（v46）：
+- 新增 `src/OpenTabletDriver.Native/Windows/Avrt.cs`：封装 MMCSS
+  （`AvSetMmThreadCharacteristicsW("Games")` + `AVRT_PRIORITY_CRITICAL`），
+  **在要提速的线程自己里**登记（登记是按线程走的），失败返回 `IntPtr.Zero` 静默退回原优先级。
+- `DeviceReader.Main` 起手登记 MMCSS（critical），退出时 `AvRevertMmThreadCharacteristics`。
+- `WindowsPointer.SendLoop` 同样登记（high）：注入线程被饿住时坐标算得出但鼠标不动，
+  现象和"笔卡"一模一样。
+- `Program.Main` 设 `GCSettings.LatencyMode = SustainedLowLatency`，满载时少一次全堆回收就少一次钉住。
+- `PenTrace` 改成默认关闭，需要时 `OTD_PEN_TRACE=1` 再开（和 `OTD_RAW_TRACE` 同一套路数）。
+
+验证：进程线程里能看到 MMCSS 提权后的优先级（PowerShell
+`(Get-Process -Id <pid>).Threads | Group-Object PriorityLevel` 出现 11/13 档）。
+真实抓包率看 `data\rate-<pid>.log` 的 p95。
+
+### 7.12 缩到托盘之后"看不见、叫不回来"（2026-11-26，v46）
+
+现象：点 X 之后窗口没了，设备还在工作（笔照样能动），但没有任何入口能把面板叫回来。
+
+原因有三层，全都补上了：
+1. 托盘项只有右键菜单，**左键点击没有处理** —— 点了图标没反应，看起来就是"图标没用/没有"。
+2. Win11 默认把新图标塞进"隐藏的图标"。`EnsureTrayIconPromoted` 原来只在构造时跑一次，
+   而 Explorer 是**注册之后**才写 `HKCU\Control Panel\NotifyIconSettings` 的，启动瞬间常常还没有记录，
+   于是那次检查经常扑空。现在按 1s/4s/10s 补三刀，改完把图标关掉再打开一次强制 Explorer 重读。
+3. 没有"第二条命"：图标真丢了就彻底失联。
+
+改法（v46）：
+- `TrayIcon.Clicked` → `ShowFromTray()`（左键单击开窗口）；`ShowFromTray` 加上
+  `Topmost` 来回一拨抢前台，否则窗口"显示了但还在后面"。
+- 新增唤醒管道 `Instances.TryShowExisting` / `StartShowListener`（命名管道 `otd-slim-show`，
+  按用户隔离）：**再双击一次 exe = 把已在运行的窗口叫出来**，本次进程自己退出。
+  以前双击是"顶掉旧实例"（重新读设备、丢当前状态、笔断一拍），现在是"叫醒"。
+  连不上（旧实例没在跑/没开始监听）才走原来的 `EnforceSingle`。
+- `Opened` 加 `_bootstrapped` 闸：从托盘唤回也会再触发一次 `Opened`，原来会重跑
+  `DetectAsync()`（重开 HID 流，笔断一拍），现在只在第一次跑。
+
+验证（2026-11-26 10:30，`D:\app\OpenTabletDriver`，pid 16156）：
+- `PostMessage WM_CLOSE` 模拟点 X → `IsWindowVisible=False`、进程还在（正常收进托盘）；
+- 再启动 exe → 3 秒内窗口 `IsWindowVisible=True`，进程仍然只有 16156（新进程自己退了），
+  `data\app-16156.log` 只有一行 `[Cleanup] show request served`，**没有**再出现
+  "检测结果：找到数位板"，说明设备没被重开。
+- 现网 exe `509EA498...`（45,473,568 字节），`OpenTabletDriver.Slim.v45.exe.bak` 是上一版。
+
+### 7.13 托盘图标"注册成功但系统里没有"：换成自己调 Shell_NotifyIcon（2026-11-26，v46）
+
+先按 7.12 修了一轮（左键唤回 + 补登记 + 双击 exe 叫窗口），用户回复"托盘没有，我确认没在隐藏"。
+于是做了一次硬核对：
+
+- `data\tray.log` 没有报错 → `CreateTray()` 没抛异常，Avalonia 的 `TrayIcon` 对象确实建起来了；
+- 注册表 `HKCU\Control Panel\NotifyIconSettings` 里 `D:\app\...\OpenTabletDriver.Slim.exe`
+  那条是 `IsPromoted=1`（已设为常显）；
+- 用 UI Automation 枚举 `Shell_TrayWnd` 的所有按钮（可见区和"显示隐藏的图标"都在里面），
+  **没有名为 "OTD Slim" 的按钮**。
+
+⇒ 结论：Avalonia 的 TrayIcon 在这个单文件/裁剪构建里"对象有了、Shell 里没有"，
+不抛异常、也不留任何可查的信号。属于哑失败，不能靠它。
+
+改法：
+- 新增 `NativeTray.cs`：直接 `Shell_NotifyIconW(NIM_ADD)`。自己建一个隐藏窗口收消息
+  （`WM_APP+0x21` 回调 → `WM_LBUTTONUP` 开窗口 / `WM_RBUTTONUP` 弹 `TrackPopupMenu`，
+  `TaskbarCreated` 注册消息 → 资源管理器重启后自动重挂）。
+  图标用 `LoadImageW(LR_LOADFROMFILE)` 读 `data\tray.ico` —— ICO 是 Windows 原生格式，
+  user32 解得动，不经过 Skia。
+- 关键：注册完立刻 `Shell_NotifyIconGetRect` 把图标矩形读回来，写进 `data\tray.log`。
+  拿得到矩形 = 图标真的落在任务栏上；拿不到 = 记 HRESULT，一眼看出是"没挂上"还是"被折叠"。
+- 窗口图标也改走原生：`WM_SETICON` + `LoadImage`（`WindowIconNative.cs`），
+  标题栏 / 任务栏按钮 / Alt-Tab / 托盘四处一致。Avalonia 的 `Window.Icon` 留着但不指望它。
+- 托盘建不起来时不再挂空位：`AppIcon()` 无图就跳过托盘项，点 X 直接退出（不会变成"藏起来又找不回"）。
+
+验证（2026-11-26 10:42–10:44，pid 8600）：
+- `data\tray.log`：`tray(native): added rect=(3118,2076)-(3174,2160) ico=D:\app\OpenTabletDriver\data\tray.ico`；
+- UI Automation 在任务栏上枚举到按钮 `OTD Slim`，位置 x=3118、y=2076（在"显示隐藏的图标"右边一格）；
+- 端到端：`PostMessage WM_CLOSE` 模拟点 X → 窗口隐藏、进程仍在；UIA 点托盘按钮 → 窗口 2 秒内回来
+  （`IsWindowVisible=True`）。
+
+教训：托盘这种"看得见才算数"的东西，注册 API 的返回值不够，必须回读系统里的实际状态（GetRect / UIA）。
+
+### 7.14 托盘右键菜单加"重启驱动"（2026-11-26，v46）
+
+菜单现在是：**打开面板 / 重启驱动 / 分隔线 / 退出**（原生 `AppendMenuW` + `TrackPopupMenu`，
+`TPM_RETURNCMD` 直接取返回 id；`WM_COMMAND` 那条分支留着给脚本/自动化触发用）。
+
+"重启驱动" = `SlimHost.RestartDriver()`：停掉输出管线 → 释放全部设备句柄 → `Rebind(force:true, fullDetect:true)`
+→ 重新开输出。**不动进程、不重建窗口**，全局钩子和当前页面都保留。
+
+一个坑（第一版就踩到了）：一开始复用了设备热插拔用的 `TryFastRestore()`（只按上一块配置快速重挂），
+结果重启后日志出现 `Failed to find auxiliary device, express keys may be unavailable`，
+即 express keys / 环可能没了。改成走完整 `_driver.Detect()`（含辅助设备枚举）后与冷启动完全一致。
+这次 `Detect` 实测 422ms，不算慢，没必要为省这点时间牺牲按键。
+
+重活扔在 `Task.Run` 里，界面不卡；`data\tray.log` 会记
+`重启驱动：开始 … 重启驱动：完成（运行中 · 屏幕 3840x2160 · 数位板 224x126mm）`，
+界面靠 `StateChanged` 自动刷新。
+
+验证（2026-11-26 10:57，pid 12068）：
+- 托盘菜单 UIA 枚举到三项：打开面板 / 重启驱动 / 退出，`WM_CANCELMODE` 能正常收掉；
+- 触发 id=2 后 0.4 秒完成：`重新绑定完成：用时 422ms，已接上`、`Wintab 输出已启动（含按键管线）`；
+- 冷启动和重启后都出现同一条 aux 警告 ⇒ 属于这块板子（PTH-660）的既有现象，不是重启引入的。
+
+### 7.15 启动不弹窗（`--tray` 静默启动，2026-11-28，v46）
+
+开机自启现在不经过 Run 键，走的是计划任务 `\OTD Watchdog`（LogonTrigger，`LeastPrivilege`）→ `OtdWatchdog.exe`
+→ 它再拉 `OpenTabletDriver.Slim.exe`。所以"静默"必须从 watchdog 传下去，光改 OTD 自己没用。
+
+- `OtdWatchdog`：`psi.ArgumentList.Add("--tray")`；
+- `Program.cs`：`StartupHidden` 认 `--tray / --hidden / --minimized`；带这个标志且已有实例时**直接静默退出**，
+  避免 watchdog/Pulse 反复拉起时把面板顶到脸上；
+- `App.cs`：静默时**不挂 `desktop.MainWindow`**（lifetime 就不会自动 Show），改成静态字段持引用，
+  用 `Dispatcher.UIThread.Post(window.Bootstrap)` 单独跑初始化；`ShutdownMode` 仍是 `OnExplicitShutdown`；
+- `MainWindow`：把 `Opened` 里的初始化抽成幂等的 `Bootstrap()`（`HasLegacy` 清理 → `DetectAsync` →
+  `StartOutput` → `Refresh`），窗口一次都不显示也能把板子接上；
+- 唤回：托盘左键 / 再点一次 exe 都走 `Instances.TryShowExisting()`（`otd-slim-show` 管道），
+  `ShowFromTray()` 里把 `WindowStartupLocation` 改回 `CenterScreen` 再 `Show()`。
+
+两个坑：
+1. **`Hide()` 走不通**。试过启动后 `Hide()` 静默，结果之后 `Show()` 不生效，`IsWindowVisible` 一直是 False
+   （托盘点了也回不来）。结论：静默启动必须"从没显示过"，而不是"显示了再藏起来"。
+2. **手算居中算歪**。第一版自己拿 `Screens.Primary.WorkingArea` 乘 DPI 算坐标，唤回后落在 (767,233)，
+   偏了几像素；改回 Avalonia 自带 `CenterScreen`（窗口既然从没显示过，第一次 `Show` 时它会自己居中）。
+
+验证（2026-11-28 12:00，走真实计划任务 `schtasks /Run /TN "\OTD Watchdog"`）：
+- 命令行确认 `cmd="D:\app\OpenTabletDriver\OpenTabletDriver.Slim.exe" --tray`（pid 16904）；
+- `EnumWindows` 枚举该进程全部 HWND：`[OTD Slim]v=False`（两个窗口都不可见），屏幕上一帧都没闪；
+- `data\tray.log`：`tray(native): added rect=(3118,2076)-(3174,2160)`，托盘照常；
+- `app-16904.log`：`找到数位板` / `启动检测：VID_056A PID_0357 接口在线` / `Wintab 输出已启动（含按键管线）`
+  ⇒ 没窗口也完成了检测和输出启动，笔直接用；
+- 无参再点一次 exe：仍然只有 pid 16904（单实例），窗口 `visible=True rect=760,217 674x752`，
+  工作区 2194x1186 ⇒ 正好居中，和普通启动完全一致。
+
+### 7.16 资源紧张时笔卡顿（2026-12-01，v47 `dist-v47-lowlat`）
+
+现象：CPU 或磁盘一忙，鼠标还是顺的，笔明显发滞，然后一波补发；负载下去又正常。
+
+**先量再改**（临时探针，没有入库——它会调用真实 `SendInput` 移动系统光标，不适合留在仓库里）：
+
+| 项目 | 空闲 | 8 条 Normal 线程打满 CPU |
+|---|---|---|
+| `Thread.Sleep(1)` 普通进程 | p50 15.45ms | p50 18.58ms / max 55ms |
+| `Thread.Sleep(1)` 已申请 0.5ms 定时器 | p50 1.50ms | — |
+| `SendInput` 一次 | p50 0.75ms / p95 1.8ms | **p50 11.3ms / p95 74ms / max 324ms** |
+| `File.AppendAllText` 一行 | p50 0.94ms | p95 7.1ms / max 8.8ms（叠加写盘压力） |
+
+根因（按影响排序，全部能在源码里对上）：
+
+1. **`SendInput` 在锁里调**。`WindowsPointer.EmitPosition` 原来是在 `lock (sendSync)` 内部
+   调 `SendInput`；报文线程 `MoveTo` 入队要拿同一把锁。满载时一次 `SendInput` 卡 70~300ms，
+   报文线程就跟着停 70~300ms —— 内核那边的 HID 环形缓冲越堆越多，恢复后一口气补发，
+   表现正是"先僵住、再冲一段"。鼠标走内核原始输入，不经过用户态，所以完全不受影响。
+2. **报文线程上同步写盘**。`DeviceReader.TrackRate()` 每 3 秒 `new double[256]` + 排序 +
+   `File.AppendAllText`；`WintabDiag` 每秒一次 `FileInfo` + `AppendAllText`；
+   `SlimHost.OnLogMessage` 每次笔尖按下写一次 app 日志。磁盘一忙每次 5~9ms，全部落在同一条线程上。
+3. **定时器精度是"按进程"的**。Win11 上只有申请过的进程才拿到细粒度（本机实测：没申请 15.6ms，
+   申请后 1.5ms）。托盘常驻程序还会被系统当成后台套 EcoQoS。本机 22631 的
+   `PROCESS_POWER_THROTTLING` 返回 `ERROR_INVALID_FUNCTION`（系统没实现这条进程级开关），
+   但线程级 `SetThreadInformation(ThreadPowerThrottling)` 是可用的（实测返回 True）。
+4. **旧 rate 日志自己把自己骗了**。`_statIntervals` 是 256 格环形复用，笔停一会儿后里面全是
+   2s 的待机心跳，接下来整窗的 p95 都被这些旧值污染成 2000ms，真正的 16ms 抖动反而看不见。
+
+改动：
+
+- `WindowsPointer`：所有 `SendInput` 只在发送线程上执行；报文线程只写"最新一个待送点"
+  （中间点直接丢，跟鼠标的合并语义一致），按键单独排队，同一轮先位置后按键。
+  锁只保护几十个字段的读写，不再包住任何系统调用。发送线程同样登记 MMCSS + Highest。
+- 新增 `OpenTabletDriver.Plugin.AsyncFileLog`：调用方只入队（实测 1.0~1.6µs/行），
+  后台线程每 200ms 按文件聚合成批落盘；队列上限 16384 行，满了丢新行，绝不阻塞业务线程。
+  `TrackRate` / `WintabDiag` / app 日志全部改走它。
+- `TrackRate` 改成 33 格直方图（0..31ms，32=≥32ms），**每个 3 秒窗口清零**：
+  报文线程上只剩 O(1) 计数，p95/max 只反映当前窗口，不再被空闲心跳污染。
+- 新增 `OpenTabletDriver.Native.Windows.ProcessQos`：进程级关 EcoQoS + 内存优先级 Normal；
+  线程级再关一次执行速度节流，报文/注入线程各自调用。启动日志记录真实结果，失败不致命。
+- `TimerResolution` 记录 `rc / actual / current`：以后看一行日志就知道 0.5ms 到底有没有拿到。
+- 报文线程、注入线程 `Priority = Highest`，在 MMCSS 之外再加一层普通抢占的兜底。
+
+验证状态：
+
+- 编译通过；单文件 45,489,952 字节，SHA256 `08F71DF55914A35D…`；
+- 冒烟：`dist-v47-lowlat\OpenTabletDriver.Slim.exe --wacom-status` 正常退出，
+  `crash-<pid>.log`：`qos=[powerThrottle=n/a(1) memoryPriority=normal]`；
+- `AsyncFileLog` 单测：5000 行入队 4~7ms，落盘顺序正确；
+- **端到端（满载下笔画延迟）尚未实测**：需要换上新 exe 后在实际负载下画一笔，
+  对比 rate 日志的 p95。旧版 200pps 窗口的 p95 中位数是 16ms，换版后应贴近 5~6ms。
+
+
+## v49（2026-12-04）：托盘唤回窗口修复
+
+**现象**：托盘图标在（`Shell_NotifyIconGetRect` 回读得到矩形），但左键双击、右键菜单「打开面板」都没反应；
+`data\crash-<pid>.log` 里两次 `ui-exception` 都是同一条：
+`MainWindow.ShowFromTray() → Window.Show() → 文本排版 → System.DllNotFoundException`（HarfBuzzSharp）。
+进程一直活着，所以用户视角就是"点了没反应"。
+
+**根因**：现场那个 12-01 的 exe 是单文件发布，但**漏了 `IncludeNativeLibrariesForSelfExtract`** ——
+原生库没有随包释放到 `%TEMP%\.net\OpenTabletDriver.Slim\<hash>\`（那里只有别的构建留下的
+`av_libglesv2.dll` / `libSkiaSharp.dll`，没有 `libHarfBuzzSharp.dll`），exe 旁边也没有散放的 dll，
+所以第一次排版时 DllImport 找不到 libHarfBuzzSharp。
+静默启动时窗口一次都不显示，所以永远不会走到排版；第一次被托盘叫出来才炸，表现就是"只有托盘唤回失败"。
+
+**改动**：
+
+- `OpenTabletDriver.Slim.csproj`：把 `IncludeNativeLibrariesForSelfExtract` / `EnableCompressionInSingleFile`
+  写进工程。以前只写在命令行里，漏一次就是这次的事故；现在 `dotnet publish` 不带这两个参数也对。
+- 新增 `NativeBootstrap`：启动时按 DllImport 那套规则把三个库提前装进来
+  （`NativeLibrary.TryLoad(name, 当前程序集, null)` —— 裸名字的 `NativeLibrary.Load` 不认单文件的释放目录，
+  实测三个全 `missing`），并拷一份到 `data\native\`；`ShowFromTray` 前再确认一次，`%TEMP%` 被清也能兜回来。
+- `ShowFromTray` 整个包 try/catch：失败写 `data\tray.log`，并把半显示的窗口 `Hide()` 回去，下次还能干净重来。
+  以前异常被 Avalonia 的 UI 异常处理吞掉，日志里只有一条 `ui-exception`。
+- `NativeTray` 记录每次点击与菜单选择（`tray click:` / `tray menu:`），以后能先分清"消息没到"和"显示失败"。
+- 新增自检 `--nativecheck`：在 exe 旁边写 `nativecheck.txt`，列出三个库的实际路径与 `data\native` 副本。
+
+**发布/验证**：
+
+- `dist-v49-trayfix/OpenTabletDriver.Slim.exe`，23,680,813 字节，SHA256 前 16 位 `D6F86C1DA90813C3`；
+- `tools\deploy-v49.cmd`（自提权 → 停看护 → 换 exe → 再起看护）已执行，现场 exe 哈希一致，
+  旧版备份 `OpenTabletDriver.Slim.exe.bak-v48-20261204`；
+- 现场 `data\tray.log`：`native: …` 三个库全部装进来、`snapshot=copied=3`；托盘项 `added rect=…`；
+- 同版本实测「打开面板」链路：`open: shown visible=True state=Normal`，窗口正常出现。
+
+**已知遗留**：命名管道的"双击 exe 唤回"在**主程序以管理员身份运行**时会被完整性级别拒绝
+（客户端 `Access denied`），退回旧行为——新实例顶掉旧实例（新实例是普通权限）。托盘点击不受影响，
+因为那条消息是 Explorer 直接投递的。要修就得给管道降 mandatory label，暂未动。
+
+## v50（2026-12-04）：管理员运行时托盘/唤回可用，常驻管理员可改回普通权限
+
+**用户报告**：一直是管理员身份运行，双击托盘不出窗口、右键"打开面板"也没反应；
+另外"管理员的弹窗"里点不动。
+
+**先分清三件事**：
+
+- v49 之前的托盘唤回失败是**原生库没释放**（已修），跟管理员身份无关；
+- 但管理员身份确实带来两个独立问题：① 命名管道跨完整性级别被拒（Medium 连 High 报
+  `Access to the path is denied`），"再双击一次 exe"的唤回失效；② UIPI 默认把 Explorer（Medium）
+  发给 High 窗口的消息挡在门外，托盘回调 `WM_APP+0x21` 有可能根本到不了窗口——
+  这与"管理员时托盘点不动"的体感一致，属于必须修的一条；
+- **UAC 弹窗点不动是 Windows 的设计**：`consent.exe` 跑在 System 完整性，UIPI 会丢弃低完整性
+  进程 `SendInput` 出来的输入，所以任何"软件模拟的鼠标"（包括 OTD / 数位板）都点不到它，
+  物理鼠标和键盘才有效（键盘 `Alt+Y` / `Tab` 选"是"再回车）。代码层面唯一的解法是**让 UAC 不出现**。
+
+**改动**：
+
+- `NativeTray`：窗口建好后对 `CallbackMessage` 和 `TaskbarCreated` 调
+  `ChangeWindowMessageFilterEx(MSGFLT_ALLOW)`，日志写成 `uipi[callback=ok taskbarCreated=ok]`；
+  提权/不提权两种跑法都能收到托盘点击。
+- `Instances`：管道连不上但确实还有实例在跑时，把请求写成 `data\show.request`；
+  常驻实例每 400ms 比对它的 `LastWriteTimeUtc`，一变就 `ShowFromTray`。
+  跨完整性级别也能唤回，且不再"新实例顶掉旧实例"。
+- `OtdWatchdog.InstallAutostart()`：`/RL HIGHEST` → `/RL LIMITED`，以后重建任务不会再默认提权。
+
+**部署方式（这次全程零 UAC）**：运行中的 exe 允许改名（映像带 `FILE_SHARE_DELETE`）——
+先 `Copy` 成 `.new`，把旧 exe 改名成 `.bak`，再把 `.new` 改名成正式名；
+然后用特权助手的 `kill-others` 结束旧实例，看护按新文件自动拉起。看护 exe 同法替换。
+
+**验证**：
+
+- 现场 pid 22780（v50）由看护拉起，`data\tray.log`：
+  `tray(native): added rect=… uipi[callback=ok taskbarCreated=ok]`；
+- 从**普通权限**再启动一次 exe：新实例写 `data\show.request` 后退出（exit=0），
+  常驻实例日志 `[Cleanup] show request served by file`，`tray.log` 出现
+  `open: shown visible=True state=Normal bounds=0, 0, 660, 720` —— 跨完整性唤回打通。
+
+**尚未执行的一步**：`\OTD Watchdog` / `\OTD Watchdog Pulse` 两个任务目前仍是 `HighestAvailable`，
+所以 OTD 现在还是提权进程。`tools\deploy-v50.ps1` 会把两个任务降成 `LIMITED` 再重启看护
+（之后 OTD 以普通权限跑、日常再也不会有 UAC；特权操作照旧走 OtdHelper 服务）。
+改计划任务的运行级别必须管理员，这一步需要**一次** UAC —— 用键盘过，笔点不动。
+
+## v51（2026-12-07）：Wacom 重装后接管失败（板子"断开"）——接管补上 HID 路由驱动卸载
+
+**用户报告**：装上 Wacom 驱动做测试后点「接管 Wacom」，服务显示已禁用、进程也清了，
+但 OTD 检测不到板子，界面变成"没有可用数位板，等它插回来"；体感就是"接管把板子断开"。
+
+**现场证据**：
+
+- `data\app-19836.log`：`WinUSB: Cannot create device for '\\?\usb#vid_056a&pid_0357&mi_01#...'`、
+  `IOException: Failed to retrieve report descriptor`，最后 `Detect: No tablets were detected`；
+- PnP：`USB\VID_056A&PID_0357&MI_00` / `MI_02` 仍绑在 `wachidrouter_pro.inf`（Wacom 3.8.10.28，oem34），
+  `MI_00&Col02` 的输入报告是 193 字节，`FeatureInitReport 02-02` 被 Wacom 驱动拦下；
+- 手工 `pnputil /delete-driver oem34 /uninstall /force` + `oem36` + `pnputil /scan-devices` 后，
+  同一台机器 `--selftest` 立即找到 `Wacom PTH-660`，`MI_00&Col02` 变回 192 字节、`SetFeature` 成功。
+
+**根因**：原接管只停用户态服务（`WTabletServicePro`）和换 `Wintab32.dll`，没有动 Wacom 的
+HID 路由/过滤驱动。Wacom 驱动重装后，`wachidrouter_pro.inf` / `wacomrouterfilter.inf`
+把 `MI_00/MI_02` 重新绑走；OTD 要的 192 字节原生 HID 和 `FeatureInitReport` 都拿不到，
+所以"接管完成"但板子实际不可用。
+
+**改动**：
+
+- `WacomControl.Takeover` / `Restore`：接管时把 `wachidrouter_pro.inf`、`wacomrouterfilter.inf`
+  整包 `pnputil /export-driver` 到 `data\wacom-driver-backup`，再 `pnputil /delete-driver /uninstall /force`
+  并 `pnputil /scan-devices`；恢复时 `pnputil /add-driver <留底 INF> /install`，设备回到 Wacom 手里。
+  同时清掉以前 Zadig/libwdi 留下的 `wacom_intuos_pro_m_(interface_*)` WinUSB 包，
+  避免 `MI_02` 落回 WinUSB 导致 ExpressKey 辅助设备丢失。
+- `wacom-state.ini`：原来只在文件不存在时写一次，Wacom 重装后仍保留旧的 `4`（Disabled）。
+  现在服务当前值不是 4 就以当前值为准；当前是 4 且旧记录也是 4 时按出厂默认 2 重记，
+  避免"恢复"把服务写回禁用。`sc.exe config` 的 `start=` 只认关键字，不认数字——
+  恢复脚本改为映射 `boot/system/auto/demand/disabled`（之前 `start= 2` 直接报"无效 start= 域"）。
+- UI：点接管/恢复前先 `SlimHost.ReleaseDriver` 放掉设备句柄（否则 `pnputil /delete-driver`
+  会遇到"设备正在使用"），完成后 `Rebind(true, fullDetect:true)` 自动重新接上，不再停在"没有可用数位板"。
+- `OtdHelper` 同步实现同一套逻辑，免 UAC 路径也生效。
+
+**验证（本机现场，Wacom 6.3.38-2 + PTH-660）**：
+
+- 接管前：`WTabletServicePro` Running，`MI_00/MI_02 → oem34`，`MI_00&Col02` 193 字节；
+- `--wacom-restore`：`恢复完成`，`oem34` 回到 `MI_00/MI_02`，服务 Running，`Wintab32.dll` 还原；
+- `--wacom-takeover`：`接管完成`，`STEP1 proc=5`、`DRV DELETE oem34/oem36`、`DEV OK`、
+  `START 4`、`DONE OK`；接管后 `MI_00/MI_02 → input.inf / HidUsb`，`MI_00&Col02` 192 字节；
+- `--selftest`：`数位板 Wacom PTH-660`，`Found tablet 'Wacom PTH-660'`、`Set device feature: 02-02`
+  成功，`MI_02` 辅助设备初始化（ExpressKey 可用）；
+- 实际笔输入：`%LOCALAPPDATA%\OTDWintab\otd-wintab-17992.log` 记录到 `reports=819`、
+  `pressured=186`、`maxP=4732`，`BUTTONS 0x1/0x0`（笔尖压下/抬起）和 `IntuosV2Report` 都在走；
+- `wacom-state.ini` 为 `WTabletServicePro=2`，重复接管/恢复不再把 4 写进记录。
+

@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTabletDriver.Plugin;
 using OpenTabletDriver.Plugin.Components;
+using OpenTabletDriver.Plugin.Devices;
 using OpenTabletDriver.Plugin.Logging;
 using OpenTabletDriver.Plugin.Output;
 using OpenTabletDriver.Plugin.Platform.Pointer;
@@ -69,6 +70,13 @@ namespace OpenTabletDriver.Slim
             ConfigCount = configurations.TabletConfigurations.Count();
             _driver = new Driver(hub, parsers, configurations);
 
+            // 环的开关 / 功能就在按键页那份配置里，喂同一个实例，界面一改立刻生效
+            Touch.Buttons = Buttons;
+
+            // 睡眠唤醒 / 拔插 / 无线断链都会让 HID 设备列表抖动：
+            // 只盯和数位板有关的 VID，插个键盘不能把笔重连一次
+            hub.DevicesChanged += OnDevicesChanged;
+
             DetectWintabShim();
         }
 
@@ -86,6 +94,18 @@ namespace OpenTabletDriver.Slim
                     TabletSizeMm = new Vector2(digitizerSpec.Width, digitizerSpec.Height);
 
                 Log.Write(nameof(SlimHost), $"检测结果：{(detected ? "找到数位板" : "没有匹配的设备")}", LogLevel.Info);
+
+                // 启动这条路径不走 Rebind，接口留痕也要在这里做一遍
+                if (detected)
+                {
+                    ProbeInterface("启动检测", force: true);
+                    LogInterfaceChange();
+                }
+                else
+                {
+                    ProbeInterface("启动检测", force: true);
+                }
+
                 StateChanged?.Invoke();
                 return detected;
             }
@@ -154,6 +174,9 @@ namespace OpenTabletDriver.Slim
                     StateChanged?.Invoke();
                     return OutputState;
                 }
+
+                // 记住匹配到的是哪张配置：睡眠/拔插重挂时只按它匹配，不扫整张配置表
+                _lastConfig = tree.Properties;
 
                 var native = nativeOverride ?? _pointer ?? (_pointer = new WindowsPointer());
                 var screen = native is WindowsPointer windowPointer
@@ -245,13 +268,265 @@ namespace OpenTabletDriver.Slim
         /// </summary>
         public void StartRebindWatch()
         {
-            _rebindWatch ??= new System.Threading.Timer(_ => Rebind(false), null, 1000, 2000);
+            // 定时器回调里漏出去的异常会直接把进程带走（.NET 的线程池异常 =
+            // 进程终止，也没有任何进程内日志），所以每个回调都包一层 Guard。
+            _rebindWatch ??= new System.Threading.Timer(_ => Guard(HealthWatch, "HealthWatch"), null, 1000, 2000);
+        }
+
+        /// <summary>
+        /// 定时器回调的统一护栏：任何异常都只记日志，绝不让它冒到线程池上。
+        /// 这个程序是常驻的，掉一次设备、关一次屏都不该让它退出。
+        /// </summary>
+        private void Guard(Action action, string name)
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    Log.Write(nameof(SlimHost), $"{name} 出错，进程继续运行：{ex.GetType().Name}: {ex.Message}", LogLevel.Error);
+                    Log.Exception(ex);
+                }
+                catch
+                {
+                    // 日志本身失败也不能再抛
+                }
+            }
+        }
+
+        /// <summary>
+        /// 每 2 秒一次的自检：没设备/没接输出 → 走重新绑定；
+        /// 有设备但长时间一条报文都没有 → 判定句柄已随睡眠失效，重置连接。
+        /// </summary>
+        private void HealthWatch()
+        {
+            if (_rebinding)
+                return;
+
+            var trees = _driver.InputDevices;
+            if (_outputMode == null || trees.Length == 0)
+            {
+                Rebind(false);
+                return;
+            }
+
+            // 板子健康时一直有心跳（0x13，约两秒一包）；睡眠或无线断链后
+            // 读取流变成"永远超时"，Connected 仍是 true，只能靠时间戳判死
+            var last = 0L;
+            foreach (var tree in trees)
+                foreach (var dev in tree.InputDevices)
+                    last = Math.Max(last, dev.LastReportTicks);
+
+            var now = Environment.TickCount64;
+            var idle = now - last;
+
+            // 数据恢复流动后把退避级别放回去，下次真掉线又能快速重连
+            if (idle < 3000 && now - _lastStaleMs > 30000)
+                _staleStage = 0;
+
+            var threshold = StaleBaseMs << Math.Min(_staleStage, 4);
+            if (idle < threshold || now - _lastStaleMs < 4000)
+                return;
+
+            _lastStaleMs = now;
+            if (_staleStage < 4)
+                _staleStage++;
+
+            Log.Write(nameof(SlimHost),
+                $"数位板 {idle / 1000.0:0.0}s 没有任何报文，按掉线重置连接（第 {_staleStage} 次）",
+                LogLevel.Warning);
+
+            ResetDevices();
+        }
+
+        private const long StaleBaseMs = 6000;
+        private int _staleStage;
+        private long _lastStaleMs;
+
+        /// <summary>上一块匹配到的配置（快速重挂用）。</summary>
+        private TabletConfiguration? _lastConfig;
+
+        /// <summary>
+        /// 接管/恢复 Wacom 前先松手：把输出管线和所有设备句柄放掉。
+        /// 驱动包卸载（pnputil /delete-driver）不允许设备还被本进程打开着；
+        /// 不先松手，脚本会报"驱动包正在使用"，表现出来就是接管到一半板子掉了。
+        /// 调用方做完特权操作后再 Rebind(true, fullDetect: true) 接回来。
+        /// </summary>
+        public void ReleaseDriver(string reason)
+        {
+            try
+            {
+                Log.Write(nameof(SlimHost), "释放驱动：" + reason, LogLevel.Info);
+
+                try
+                {
+                    _outputMode?.Dispose();
+                }
+                catch
+                {
+                    // 旧模式可能已经随设备一起被释放了
+                }
+
+                _outputMode = null;
+                _buttons = null;
+                DisposeDevices();
+
+                TabletName = "未检测到";
+                DeviceCount = 0;
+                Devices = [];
+                OutputState = reason;
+                StateChanged?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex);
+            }
+        }
+
+        /// <summary>
+        /// 重启驱动（托盘菜单用）：放掉输出管线和设备句柄，重新枚举、重新接上。
+        /// 不动进程、不重建窗口，全局钩子和当前页面都保留；比"退出再打开"轻得多，
+        /// 也是拔插板子/设备卡住之后最常用的一招。
+        /// </summary>
+        public string RestartDriver()
+        {
+            Log.Write(nameof(SlimHost), "重启驱动：释放输出与设备后重新接上…", LogLevel.Info);
+
+            try
+            {
+                // 先松手再说：输出管线停掉、设备句柄全部释放
+                try
+                {
+                    _outputMode?.Dispose();
+                }
+                catch
+                {
+                    // 旧模式可能已经随设备一起被释放了
+                }
+
+                _outputMode = null;
+                _buttons = null;
+                DisposeDevices();
+
+                // 走完整 Detect（不用 TryFastRestore）：快速重挂会跳过辅助设备枚举，
+                // 实测重启后 express keys / 环会变成"不可用"；手动重启驱动不差这几秒，
+                // 换来的是和冷启动完全一致的状态。
+                Rebind(true, fullDetect: true);
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex);
+            }
+
+            Log.Write(nameof(SlimHost), "重启驱动完成：输出=" + OutputState, LogLevel.Info);
+            StateChanged?.Invoke();
+            return OutputState;
+        }
+
+        /// <summary>先放掉旧句柄再重新枚举：僵尸流不放手的话，同一个设备是打不开第二遍的。</summary>
+        private void ResetDevices()
+        {
+            try
+            {
+                _outputMode?.Dispose();
+            }
+            catch
+            {
+            }
+
+            _outputMode = null;
+            _buttons = null;
+
+            DisposeDevices();
+            Rebind(true);
+        }
+
+        private void DisposeDevices()
+        {
+            try
+            {
+                foreach (var tree in _driver.InputDevices)
+                    foreach (var dev in tree.InputDevices.ToArray())
+                        dev.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex);
+            }
+        }
+
+        /// <summary>
+        /// 知道上一块是什么板子就只匹配那一张配置（几百毫秒），
+        /// 匹配不上（换了型号/设备）才退回完整 Detect（要好几秒）。
+        /// </summary>
+        private bool TryFastRestore()
+        {
+            if (_lastConfig == null)
+                return _driver.Detect();
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (_driver.TryRestore(_lastConfig))
+                    return true;
+
+                // 刚唤醒时 Windows 还在把设备挂回来，给它几百毫秒再看
+                if (attempt < 2)
+                    System.Threading.Thread.Sleep(300);
+            }
+
+            Log.Write(nameof(SlimHost), "快速重挂失败，退回完整检测", LogLevel.Info);
+            return _driver.Detect();
+        }
+
+        private System.Threading.Timer? _deviceChangeTimer;
+        private readonly object _deviceChangeSync = new object();
+
+        /// <summary>
+        /// HID 设备列表变了（睡眠唤醒、拔插、无线重连）：只处理数位板自己的 VID。
+        /// 延迟 1.5 秒再重绑，等设备枚举稳定下来。
+        /// </summary>
+        private void OnDevicesChanged(object? sender, DevicesChangedEventArgs e)
+        {
+            try
+            {
+                var vids = _driver.KnownVendorIDs;
+                var relevant = false;
+                foreach (var change in e.Changes)
+                {
+                    if (vids.Contains(change.VendorID))
+                    {
+                        relevant = true;
+                        break;
+                    }
+                }
+
+                if (!relevant)
+                    return;
+
+                Log.Write(nameof(SlimHost), "设备列表变化（数位板相关），0.5 秒后重新绑定", LogLevel.Info);
+
+                lock (_deviceChangeSync)
+                {
+                    _deviceChangeTimer?.Dispose();
+                    _deviceChangeTimer = new System.Threading.Timer(
+                        _ => Guard(() => Rebind(true), "DevicesChanged→Rebind"),
+                        null, 500, System.Threading.Timeout.Infinite);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex);
+            }
         }
 
         /// <summary>
         /// 重新枚举并重新接上输出。force=true 时忽略节流，界面上的"重新检测"用它。
+        /// fullDetect=true 走完整 Detect（含辅助设备枚举），手动"重启驱动"用这条。
         /// </summary>
-        public string Rebind(bool force)
+        public string Rebind(bool force, bool fullDetect = false)
         {
             if (_rebinding)
                 return OutputState;
@@ -267,7 +542,6 @@ namespace OpenTabletDriver.Slim
             {
                 if (!force && _driver.InputDevices.Length > 0 && _outputMode != null)
                     return OutputState;
-
                 _rebinding = true;
                 _lastRebindMs = now;
                 Log.Write(nameof(SlimHost), "重新绑定数位板…", LogLevel.Info);
@@ -284,7 +558,14 @@ namespace OpenTabletDriver.Slim
                 _outputMode = null;
                 _buttons = null;
 
-                var detected = _driver.Detect();
+                // 旧句柄先放掉：僵尸流如果不放手，同一个设备是打不开第二遍的
+                DisposeDevices();
+
+                var started = Environment.TickCount64;
+                var detected = fullDetect ? _driver.Detect() : TryFastRestore();
+                Log.Write(nameof(SlimHost),
+                    $"重新绑定完成：用时 {Environment.TickCount64 - started}ms，{(detected ? "已接上" : "没找到设备")}",
+                    LogLevel.Info);
                 var endpoints = _driver.CompositeDeviceHub.GetDevices().ToArray();
                 DeviceCount = endpoints.Length;
                 Devices = endpoints.Select(Describe).ToArray();
@@ -292,11 +573,15 @@ namespace OpenTabletDriver.Slim
 
                 if (!detected)
                 {
+                    ProbeInterface("没找到设备", force: true);
                     OutputState = "没有可用数位板，等它插回来";
                     Log.Write(nameof(SlimHost), OutputState, LogLevel.Warning);
                     StateChanged?.Invoke();
                     return OutputState;
                 }
+
+                ProbeInterface("接上后", force: true);
+                LogInterfaceChange();
 
                 var state = StartOutput();
                 StateChanged?.Invoke();
@@ -327,7 +612,7 @@ namespace OpenTabletDriver.Slim
         private void StartDisplayWatch()
         {
             _displayWatch ??= new System.Threading.Timer(
-                _ => WatchDisplays(), null, 1000, 1000);
+                _ => Guard(WatchDisplays, "WatchDisplays"), null, 1000, 1000);
         }
 
         public void WatchDisplays()
@@ -335,6 +620,21 @@ namespace OpenTabletDriver.Slim
             try
             {
                 var now = Displays.Enum();
+
+                // 关屏 / 显示器断电 / 拔线时枚举结果会是 0 块屏。
+                // 这时候绝不能把映射和指针尺寸重算成 0，否则屏回来之前笔就是废的。
+                if (now.Count == 0)
+                {
+                    if (_displays.Count != 0)
+                    {
+                        _displays = now;
+                        Log.Write(nameof(SlimHost),
+                            "显示器全部离线（关屏/断电/拔线），保持上一次映射，等它回来", LogLevel.Warning);
+                        DisplaysChanged?.Invoke();
+                    }
+                    return;
+                }
+
                 if (SameTopology(now, _displays))
                     return;
 
@@ -379,6 +679,109 @@ namespace OpenTabletDriver.Slim
         private static string DescribeTopology(IReadOnlyList<Displays.Info> list) =>
             string.Join(" | ", list.Select(d =>
                 $"{d.Device.Replace(@"\\.\", "")} {d.Width}x{d.Height}@({d.X},{d.Y}){(d.Primary ? " 主屏" : "")}"));
+
+        // ---- 接口层识别：板子不在时，到底"设备掉了"还是"驱动没认出来" ----
+        private long _lastProbeMs;
+        private string _lastProbeText = string.Empty;
+        private string _lastTabletPath = string.Empty;
+
+        private (int VendorId, int ProductId)? KnownTabletId()
+        {
+            // 首次接上时 _lastConfig 还没写（它在输出启动时才记住），先问已检测到的表
+            var ids = _lastConfig?.DigitizerIdentifiers;
+            if ((ids == null || ids.Count == 0) && _driver is { } driver)
+                ids = driver.Tablets.FirstOrDefault()?.Properties.DigitizerIdentifiers;
+
+            if (ids == null || ids.Count == 0)
+                return null;
+            return (ids[0].VendorID, ids[0].ProductID);
+        }
+
+        private static string ShortPath(string path)
+        {
+            // 设备路径形如 \\?\hid#vid_056a&pid_0357&mi_00&col_02#7&2a1b3c&0&0000#{guid}
+            // 后面的 GUID 都一样，真正区分"插在哪个口"的是 #{ 前面那段实例路径
+            var cut = path.IndexOf("#{", StringComparison.Ordinal);
+            return cut > 0 ? path[..cut] : path;
+        }
+
+        private static string[] HidPaths(int vendorId, int productId)
+        {
+            try
+            {
+                return HidSharp.DeviceList.Local
+                    .GetHidDevices(vendorId, productId)
+                    .Select(d => d.DevicePath)
+                    .ToArray();
+            }
+            catch
+            {
+                return Array.Empty<string>();
+            }
+        }
+
+        /// <summary>
+        /// 直接问 HID 层：这个 VID/PID 的接口还在不在、挂在哪个口。
+        /// 拔插/关显示器以后靠它区分"板子没了"和"程序没认出来"，也顺手记下接口路径。
+        /// </summary>
+        private void ProbeInterface(string tag, bool force)
+        {
+            try
+            {
+                var id = KnownTabletId();
+                if (id == null)
+                    return;
+
+                var now = Environment.TickCount64;
+                if (!force && now - _lastProbeMs < 4000)
+                    return;
+                _lastProbeMs = now;
+
+                var paths = HidPaths(id.Value.VendorId, id.Value.ProductId);
+                var online = paths.Length > 0;
+                var text = $"VID_{id.Value.VendorId:X4} PID_{id.Value.ProductId:X4} " +
+                           (online ? $"接口在线（{string.Join(" | ", paths.Select(ShortPath))}）" : "接口上已经看不到这块板子");
+
+                if (text != _lastProbeText)
+                {
+                    _lastProbeText = text;
+                    Log.Write(nameof(SlimHost), $"{tag}：{text}", online ? LogLevel.Info : LogLevel.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write(nameof(SlimHost), "接口探测失败：" + ex.Message, LogLevel.Warning);
+            }
+        }
+
+        /// <summary>接上以后记一下这次是从哪个接口挂上来的；换了口（比如插到显示器上）会写一行。</summary>
+        private void LogInterfaceChange()
+        {
+            try
+            {
+                var id = KnownTabletId();
+                if (id == null)
+                    return;
+
+                var paths = HidPaths(id.Value.VendorId, id.Value.ProductId);
+                if (paths.Length == 0)
+                    return;
+
+                var signature = string.Join(" | ", paths.Select(ShortPath).OrderBy(p => p, StringComparer.Ordinal));
+                if (_lastTabletPath.Length == 0)
+                    Log.Write(nameof(SlimHost), $"板子接在：{signature}", LogLevel.Info);
+                else if (signature != _lastTabletPath)
+                    Log.Write(nameof(SlimHost),
+                        $"板子换了接口接回来：旧 {_lastTabletPath} → 新 {signature}", LogLevel.Info);
+
+                _lastTabletPath = signature;
+            }
+            catch (Exception ex)
+            {
+                // 只是留痕，失败不影响连接，但要能看到为什么没留痕
+                Log.Write(nameof(SlimHost), "接口留痕失败：" + ex.Message, LogLevel.Warning);
+            }
+        }
 
         /// <summary>
         /// 端到端验证点击链路：用替身指针跑完整管线，喂真实语义的报文 ——
@@ -499,14 +902,20 @@ namespace OpenTabletDriver.Slim
         {
             LogReceived?.Invoke($"[{message.Level}] {message.Group}: {message.Message}");
 
-            // 设备/解析相关的错误只在这里出现，落盘一份，出问题才能查
+            // 设备/解析相关的错误只在这里出现，落盘一份，出问题才能查。
+            // 这条回调会从报文线程进来（例如每次笔尖按下），所以只入队，写盘交给后台线程。
             try
             {
                 var dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "OTDWintab");
-                Directory.CreateDirectory(dir);
-                File.AppendAllText(
+                if (!_logDirReady)
+                {
+                    Directory.CreateDirectory(dir);
+                    _logDirReady = true;
+                }
+
+                AsyncFileLog.Append(
                     Path.Combine(dir, $"app-{Environment.ProcessId}.log"),
                     $"{DateTime.Now:HH:mm:ss} [{message.Level}] {message.Group}: {message.Message}{Environment.NewLine}");
             }
@@ -515,6 +924,8 @@ namespace OpenTabletDriver.Slim
                 // 写日志失败不影响运行
             }
         }
+
+        private bool _logDirReady;
 
         /// <summary>
         /// 命令行自检：不弹窗，直接跑一遍底层并把结果拼成文本，用于验证环境。

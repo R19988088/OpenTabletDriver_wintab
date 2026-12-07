@@ -8,6 +8,7 @@
 | 路径 | 内容 |
 |---|---|
 | `src/` | **OTD Slim 精简版**源码（Avalonia 单进程；去掉插件系统、设置层、RPC、自动更新），当前主线，说明见 [docs/otd-slim.md](docs/otd-slim.md) |
+| `src/OtdHelper/` | 特权助手（LocalSystem 服务）：代做写 System32、接管/恢复 Wacom、清残留实例；主程序普通权限跑，全程零 UAC，见 [docs/privileged-helper.md](docs/privileged-helper.md) |
 | `plugin/` | 完整版 0.6.x 上的 Wintab 输出模式插件 `OpenTabletDriver.Wintab` |
 | `shim/` | 用户态 `Wintab32.dll` 的 Rust 实现（WinTab API + 共享内存消费 + 手感处理） |
 | `ux-patch/` | 完整版改过的上游文件（手感面板、模式开关、日志降噪等） |

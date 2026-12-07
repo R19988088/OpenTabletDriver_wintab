@@ -17,6 +17,12 @@ namespace OpenTabletDriver.Slim
         public static string ExePath =>
             Environment.ProcessPath ?? AppContext.BaseDirectory + "OpenTabletDriver.Slim.exe";
 
+        /// <summary>
+        /// 开机自启用的命令行：带上 --tray，开机时只在托盘里起来，不弹面板
+        /// （以前只写 exe 路径，每次开机都会把窗口蹦出来一次）。
+        /// </summary>
+        public static string CommandLine => $"\"{ExePath}\" --tray";
+
         public static bool IsEnabled()
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunPath, false);
@@ -33,7 +39,7 @@ namespace OpenTabletDriver.Slim
                     return;
 
                 using var key = Registry.CurrentUser.OpenSubKey(RunPath, true);
-                key?.SetValue(ValueName, $"\"{ExePath}\"", RegistryValueKind.String);
+                key?.SetValue(ValueName, CommandLine, RegistryValueKind.String);
             }
             catch
             {
@@ -49,7 +55,7 @@ namespace OpenTabletDriver.Slim
 
             if (enabled)
             {
-                key.SetValue(ValueName, $"\"{ExePath}\"", RegistryValueKind.String);
+                key.SetValue(ValueName, CommandLine, RegistryValueKind.String);
                 CleanLegacy();
             }
             else if (key.GetValue(ValueName) != null)
@@ -131,3 +137,4 @@ namespace OpenTabletDriver.Slim
         }
     }
 }
+

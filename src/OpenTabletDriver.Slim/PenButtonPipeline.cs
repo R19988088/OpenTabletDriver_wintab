@@ -5,6 +5,7 @@ using OpenTabletDriver.Plugin.Logging;
 using OpenTabletDriver.Plugin.Output;
 using OpenTabletDriver.Plugin.Platform.Pointer;
 using OpenTabletDriver.Plugin.Tablet;
+using OpenTabletDriver.Plugin.Tablet.Wheel;
 
 namespace OpenTabletDriver.Slim
 {
@@ -29,6 +30,17 @@ namespace OpenTabletDriver.Slim
         private readonly bool[] previous = new bool[TrackedBarrelButtons];
         private readonly PenBinding[] barrelBindings = new PenBinding[TrackedBarrelButtons];
         private readonly bool[] barrelDouble = new bool[TrackedBarrelButtons];
+
+        // 数位板上的 8 个 ExpressKey（0x11 报文的 AuxButtons[0..7]）。
+        // 和笔按键同一套语义：按下发动作、抬起释放；双击是一次性连发。
+        private readonly bool[] auxPrevious = new bool[ButtonsConfig.AuxButtonCount];
+        private readonly PenBinding[] auxBindings = new PenBinding[ButtonsConfig.AuxButtonCount];
+        private readonly bool[] auxDouble = new bool[ButtonsConfig.AuxButtonCount];
+
+        // 触控环中间那个圆按键（同一个 0x11 报文里的 WheelButtons[0]）
+        private bool centerDown;
+        private bool centerDouble;
+        private PenBinding centerBinding = PenBinding.None;
 
         private bool eraser;
         private bool tipDown;
@@ -65,6 +77,14 @@ namespace OpenTabletDriver.Slim
                 HandleTip(tabletReport.Pressure);
                 HandleBarrelButtons(tabletReport.PenButtons);
             }
+            else if (report is IAuxReport auxReport)
+            {
+                // 0x11：环的位置 / 环中键 / 上排 4 个 + 下排 4 个 ExpressKey 都在这一包里。
+                // 环的转向不在这里处理（TouchEngine 负责把环翻译成滚轮），这里只认按键位。
+                HandleAuxButtons(auxReport.AuxButtons);
+                if (report is IWheelButtonReport ringCenter)
+                    HandleCenterButton(ringCenter.WheelButtons);
+            }
             else if (report is OutOfRangeReport)
             {
                 ReleaseAll();
@@ -75,9 +95,16 @@ namespace OpenTabletDriver.Slim
 
         private static long _traceLines;
 
+        /// <summary>默认关闭：这是热路径上的同步写盘（实测 0.38ms/次），满载时只会让笔更卡。</summary>
+        private static readonly bool PenTraceEnabled =
+            Environment.GetEnvironmentVariable("OTD_PEN_TRACE") == "1";
+
         /// <summary>每条笔报告都落盘一行，用来判断"报告到底还进不进得来"。</summary>
         private static void PenTrace(ITabletReport report)
         {
+            if (!PenTraceEnabled)
+                return;
+
             if (System.Threading.Interlocked.Increment(ref _traceLines) > 6000)
                 return;
 
@@ -158,6 +185,72 @@ namespace OpenTabletDriver.Slim
             }
         }
 
+        /// <summary>
+        /// 数位板上的 8 个 ExpressKey。按下 → 发动作，抬起 → 释放；
+        /// 自定义键优先于内置动作，和笔侧键走同一条 Resolve。
+        /// </summary>
+        private void HandleAuxButtons(bool[]? states)
+        {
+            for (var i = 0; i < ButtonsConfig.AuxButtonCount; i++)
+            {
+                var state = states != null && i < states.Length && states[i];
+                if (state == auxPrevious[i])
+                    continue;
+
+                auxPrevious[i] = state;
+
+                var custom = config.AuxCustomAt(i);
+                var function = ButtonsConfig.Parse(config.AuxKeyAt(i));
+                var label = AuxLabel(i);
+
+                if (state)
+                {
+                    PressCount++;
+                    (auxBindings[i], auxDouble[i]) = Resolve(custom, function);
+                    Press(auxBindings[i], auxDouble[i], label, function, custom);
+                }
+                else
+                {
+                    ReleaseCount++;
+                    if (!auxDouble[i])
+                        Release(auxBindings[i]);
+                }
+            }
+        }
+
+        /// <summary>触控环中间的圆按键：按下发动作、抬起释放，和 ExpressKey 同一套。</summary>
+        private void HandleCenterButton(bool[][]? buttons)
+        {
+            var state = buttons != null && buttons.Length > 0
+                && buttons[0] != null && buttons[0].Length > 0
+                && buttons[0][0];
+
+            if (state == centerDown)
+                return;
+
+            centerDown = state;
+            var custom = config.CenterCustom;
+            var function = ButtonsConfig.Parse(config.CenterKey);
+
+            if (state)
+            {
+                PressCount++;
+                (centerBinding, centerDouble) = Resolve(custom, function);
+                Press(centerBinding, centerDouble, "中心键", function, custom);
+            }
+            else
+            {
+                ReleaseCount++;
+                if (!centerDouble)
+                    Release(centerBinding);
+            }
+        }
+
+        /// <summary>0..3 是触控环上排，4..7 是下排（真机上顺序若有出入，只改这里即可）。</summary>
+        private static string AuxLabel(int index) => index < 4
+            ? $"上排{index + 1}"
+            : $"下排{index - 3}";
+
         private static (PenBinding Binding, bool DoubleClick) Resolve(string custom, PenFunction function)
         {
             if (!string.IsNullOrWhiteSpace(custom))
@@ -208,6 +301,13 @@ namespace OpenTabletDriver.Slim
             if (binding.IsMouse)
             {
                 handler.Deactivate(binding.MouseAction);
+
+                // 锁轴必须在抬起这一下收掉：抬起是笔自己的报文，可靠；
+                // 而注入出去的右键抬起，PS 的 HUD 有可能吞掉，鼠标钩子收不到 RUp，
+                // 表现就是"手松开了但光标还被锁着、像有延迟"。
+                if (binding.MouseAction == PenAction.BarrelButton1)
+                    HotkeyEngine.EndAxisLock();
+
                 if (binding.Modifiers.Length > 0)
                     WindowsKeyboard.ReleaseModifiers(binding.Modifiers);
             }

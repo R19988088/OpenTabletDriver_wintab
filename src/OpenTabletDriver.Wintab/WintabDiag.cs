@@ -1,6 +1,6 @@
 using System;
 using System.IO;
-using System.Text;
+using OpenTabletDriver.Plugin;
 
 namespace OpenTabletDriver.Wintab
 {
@@ -13,6 +13,9 @@ namespace OpenTabletDriver.Wintab
     /// both halves, "no pressure in the application" cannot be told apart from "OTD never
     /// saw pressure" or "the shared ring was never created". One small text file per OTD
     /// process is enough to answer all three, and it survives the tab being closed.
+    ///
+    /// 注意：调用方是报文线程（STAT 每秒一行），所以这里只入队，落盘交给
+    /// <see cref="AsyncFileLog"/>。同步 AppendAllText 在磁盘忙的时候会卡住整条笔的链路。
     /// </summary>
     internal static class WintabDiag
     {
@@ -21,57 +24,49 @@ namespace OpenTabletDriver.Wintab
         private static readonly object Gate = new();
         private static string? path;
         private static bool resolved;
-        private static bool full;
 
         private static string? LogPath()
         {
-            if (resolved)
+            lock (Gate)
+            {
+                if (resolved)
+                    return path;
+
+                resolved = true;
+                try
+                {
+                    var dir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                    if (string.IsNullOrEmpty(dir))
+                        return path = null;
+
+                    var folder = Path.Combine(dir!, "OTDWintab");
+                    Directory.CreateDirectory(folder);
+                    path = Path.Combine(folder, $"otd-wintab-{Environment.ProcessId}.log");
+                }
+                catch
+                {
+                    path = null;
+                }
+
                 return path;
-
-            resolved = true;
-            try
-            {
-                var dir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-                if (string.IsNullOrEmpty(dir))
-                    return path = null;
-
-                var folder = Path.Combine(dir!, "OTDWintab");
-                Directory.CreateDirectory(folder);
-                path = Path.Combine(folder, $"otd-wintab-{Environment.ProcessId}.log");
             }
-            catch
-            {
-                path = null;
-            }
-
-            return path;
         }
 
         public static void Write(string message)
         {
-            lock (Gate)
+            var target = LogPath();
+            if (target == null)
+                return;
+
+            try
             {
-                var target = LogPath();
-                if (target == null || full)
-                    return;
-
-                try
-                {
-                    var info = new FileInfo(target);
-                    if (info.Exists && info.Length > MaxBytes)
-                    {
-                        full = true;
-                        File.AppendAllText(target, "LOG FULL, further lines dropped\n", new UTF8Encoding(false));
-                        return;
-                    }
-
-                    var stamp = Environment.TickCount64;
-                    File.AppendAllText(target, $"{stamp,10} {message}\n", new UTF8Encoding(false));
-                }
-                catch
-                {
-                    // Diagnostics must never break the output path.
-                }
+                var stamp = Environment.TickCount64;
+                // 4MB 上限由 AsyncFileLog 在后台线程按已写字节数判断，超了就丢后续行
+                AsyncFileLog.AppendLimited(target, $"{stamp,10} {message}\n", MaxBytes);
+            }
+            catch
+            {
+                // Diagnostics must never break the output path.
             }
         }
 

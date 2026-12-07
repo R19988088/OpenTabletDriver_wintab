@@ -73,16 +73,16 @@ namespace OpenTabletDriver.Slim
         private static volatile bool _winForwarded;
         private static System.Threading.Timer? _winTimer;
 
-        // 双击 Shift
-        private static long _shiftDownAt;
+        // 双击 Shift：按住不放时系统会连发 keydown（没有中间的抬起），
+        // 所以要靠"按住状态 + 上一次抬起时间"分辨真正的两下，不能按 keydown 间隔猜
+        private static bool _shiftHeld;
+        private static long _shiftReleasedAt;
+        private static int _copyRunning;
 
         // Alt + 右键单方向拖动（volatile，鼠标移动时只读这个，不做任何系统调用）
         private static volatile bool _axisActive;
         private static bool _axisLocked;
         private static bool _axisAdjusting;
-        private static int _axisStartX;
-        private static int _axisStartY;
-        private static long _axisLockAt;
 
         // 任务栏矩形缓存，来源是后台 2 秒刷新，回调里只做数值比较
         private static volatile int _taskbarLeft;
@@ -111,7 +111,6 @@ namespace OpenTabletDriver.Slim
         private static long _winHeld;
         private static long _shiftCopied;
         private static long _axisLockedCount;
-        private static float _lockScreenX;
         private static float _lockScreenY;
         private static int _lockedAxis;
         private static long _everythingGuard;
@@ -172,28 +171,77 @@ namespace OpenTabletDriver.Slim
 
         /// <summary>
         /// 给触摸环用的滚轮注入：delta 为 120 的整数倍（正 = 向上/向前）。
+        /// 开了平滑滚动就先喂给平滑管线（环转出来的滚动也是一段一段的，平滑后才是连续的）；
         /// 事件带 OtdMarker，自己的鼠标钩子会放行，不会被当成"用户滚轮"再翻译一次。
         /// </summary>
-        public static bool Wheel(int delta, bool horizontal = false) => SendWheel(delta, horizontal);
+        public static bool Wheel(int delta, bool horizontal = false)
+        {
+            if (SmoothScroll.Feed(delta, horizontal, invert: false, guardModifiers: false))
+                return true;
+
+            return SendWheel(delta, horizontal);
+        }
 
         /// <summary>
         /// 笔的坐标是先算出来再由我们自己注入的，所以锁方向要在这里夹一次，
         /// 不能指望鼠标钩子里再改（注入的事件改 lParam 无效）。
         /// </summary>
+        /// <summary>锁轴是否正在生效（输出侧据此决定要不要做距离过滤）。</summary>
+        public static bool AxisLockActive => _axisActive;
+
         public static (float X, float Y) ClampAxis(float x, float y)
         {
-            if (!_axisActive || !_cfg.PsBrushAxis)
+            if (!_axisActive || !_axisLocked || !_cfg.PsBrushAxis)
                 return (x, y);
 
             switch (_lockedAxis)
             {
-                case 1: // 横向移动：纵向固定在锁定点
+                case 1: // 只放横向：纵向钉死在按下点，PS 那边再怎么拖都不会出量
                     return (x, _lockScreenY);
-                case 2: // 纵向移动：横向固定在锁定点
-                    return (_lockScreenX, y);
                 default:
                     return (x, y);
             }
+        }
+
+        /// <summary>
+        /// Alt + 右键按下这一下就锁死成横向（不再等第一下移动去"猜方向"）。
+        /// 以前是看谁先动得多就锁谁，起手稍微带一点上下就锁成纵向，
+        /// 结果上下大角度全放过去，PS 里就会触发不透明度/硬度。
+        /// </summary>
+        public static void ArmAxisLock(int x, int y)
+        {
+            if (!_cfg.PsBrushAxis)
+                return;
+
+            var wasActive = _axisActive;
+            if (!wasActive)
+                Interlocked.Increment(ref _axisLockedCount);
+
+            _lockScreenY = y;
+            _axisLocked = true;
+            _lockedAxis = 1;
+
+            // volatile 写在最后：读到 true 时上面的坐标已经就位
+            _axisActive = true;
+
+            // Wintab 那条流也要一起钉住（PS 是从 Wintab 拿纵向位移的），
+            // 并且锁轴期间把距离过滤整条放行
+            OpenTabletDriver.Wintab.WintabPointer.BeginAxisFreeze();
+
+            if (!wasActive)
+                Post(() => Log($"锁轴 armed at {x},{y}"));
+        }
+
+        public static void EndAxisLock()
+        {
+            var wasActive = _axisActive;
+            _axisActive = false;
+            _axisLocked = false;
+            _lockedAxis = 0;
+            OpenTabletDriver.Wintab.WintabPointer.EndAxisFreeze();
+
+            if (wasActive)
+                Post(() => Log("锁轴 released"));
         }
 
         /// <summary>手动在钩子线程里重挂一次。</summary>
@@ -208,6 +256,11 @@ namespace OpenTabletDriver.Slim
         {
             _cfg = cfg;
             TimerResolution.Set(cfg.TimerResolution);
+            OpenTabletDriver.Wintab.WintabPointer.MinStepPixels = (float)cfg.MinOutputStep; // 输出只跟距离走
+
+            // 平滑滚动刚被关掉时，还在往外补发的尾巴要立刻停下
+            if (!cfg.SmoothScroll)
+                SmoothScroll.Stop();
         }
 
         public static void Start()
@@ -217,6 +270,7 @@ namespace OpenTabletDriver.Slim
 
             _cfg = Tweaks.Load();
             TimerResolution.Set(_cfg.TimerResolution);
+            OpenTabletDriver.Wintab.WintabPointer.MinStepPixels = (float)_cfg.MinOutputStep;
 
             // 后台执行队列
             var worker = new Thread(() =>
@@ -404,8 +458,25 @@ namespace OpenTabletDriver.Slim
             if (vk == VkLWin && _cfg.WinKeyHold)
                 return HandleWinKey(down, up);
 
-            if (vk == VkLShift && down && _cfg.DoubleShiftCopyName)
-                HandleShift();
+            if (vk == VkLShift && _cfg.DoubleShiftCopyName)
+            {
+                if (down)
+                {
+                    // 按住不放会被系统连发 keydown，这个"连打"不是一次新的按
+                    if (_shiftHeld)
+                        return CallNextHookEx(_keyboardHook, code, wParam, lParam);
+
+                    _shiftHeld = true;
+                    HandleShiftTap();
+                }
+                else if (up)
+                {
+                    _shiftHeld = false;
+                    _shiftReleasedAt = Environment.TickCount64;
+                }
+
+                return CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
 
             if (vk == VkSpace && down && _cfg.EverythingGuard && IsForegroundClass("EVERYTHING"))
                 Post(GuardClipboardBriefly);
@@ -452,17 +523,31 @@ namespace OpenTabletDriver.Slim
             return (IntPtr)1;
         }
 
-        private static void HandleShift()
+        /// <summary>
+        /// 双击 Shift：必须是"抬起 → 400ms 内再按下"。
+        /// 之前按两次 keydown 的间隔判断，按住不放时自动重复的 keydown 全被算成双击，
+        /// 于是 Ctrl+C 被连发出去，看起来就像在目标程序里"连打"。
+        /// </summary>
+        private static void HandleShiftTap()
         {
             var now = Environment.TickCount64;
-            var doubled = now - _shiftDownAt is > 0 and < 400;
-            _shiftDownAt = now;
+            var sinceRelease = _shiftReleasedAt == 0 ? long.MaxValue : now - _shiftReleasedAt;
+            var doubled = sinceRelease is > 0 and < 400;
 
-            if (doubled)
-            {
-                Interlocked.Increment(ref _shiftCopied);
-                Post(() => _ = Task.Run(CopyFileNamesAsync));
-            }
+            // 这一次按下已经用掉上一个抬起点：三连击不会连开三次
+            _shiftReleasedAt = 0;
+
+            if (!doubled)
+                return;
+
+            // 上一次复制还没跑完就不再叠加，免得一波接一波往目标程序灌 Ctrl+C
+            if (Interlocked.CompareExchange(ref _copyRunning, 1, 0) != 0)
+                return;
+
+            Interlocked.Increment(ref _shiftCopied);
+            OpenTabletDriver.Plugin.Log.Write(nameof(HotkeyEngine),
+                $"双击 Shift（松开后 {sinceRelease}ms 再按）→ 复制文件名", OpenTabletDriver.Plugin.LogLevel.Debug);
+            Post(() => _ = Task.Run(CopyFileNamesAsync));
         }
 
         #endregion
@@ -502,11 +587,15 @@ namespace OpenTabletDriver.Slim
             // 滚轮：任务栏调音量，其它地方按开关反向
             if (message is WmMouseWheel or WmMouseHWheel)
             {
-                // 自己注入的滚轮，直接放行，否则会自己套自己
-                if (data.ExtraInfo == OtdMarker || (injected && !DebugWheel))
+                // 自己注入的滚轮，直接放行，否则会自己套自己。
+                // 注意系统会把连续的小滚轮合成一条消息，合成后注入标记/注入标志都可能丢，
+                // 所以再加一道"刚由平滑线程发出过小增量"的判断兜底。
+                var delta = (short)((data.MouseData >> 16) & 0xFFFF);
+                if (data.ExtraInfo == OtdMarker
+                    || (injected && !DebugWheel)
+                    || (injected && SmoothScroll.IsRecentOutput(delta)))
                     return CallNextHookEx(_mouseHook, code, wParam, lParam);
 
-                var delta = (short)((data.MouseData >> 16) & 0xFFFF);
                 if (delta == 0)
                     return CallNextHookEx(_mouseHook, code, wParam, lParam);
 
@@ -533,6 +622,10 @@ namespace OpenTabletDriver.Slim
                     return (IntPtr)1;
                 }
 
+                // 平滑滚动优先：吞掉原始整格滚轮，交给后台线程按弹簧曲线拆成小增量补发
+                if (_cfg.SmoothScroll && SmoothScroll.Feed(delta, horizontal, _cfg.InvertScroll, guardModifiers: true))
+                    return (IntPtr)1;
+
                 if (_cfg.InvertScroll)
                 {
                     Interlocked.Increment(ref _wheelInverted);
@@ -551,85 +644,39 @@ namespace OpenTabletDriver.Slim
             if (message == WmLeftButtonDown && _cfg.EverythingGuard && IsForegroundClass("EVERYTHING"))
                 Post(GuardClipboardBriefly);
 
-            // 右键按下这一下才查 Alt / 右键状态，之后移动事件只看 _axisActive
-            if (message == WmRightButtonDown && _cfg.PsBrushAxis && IsKeyDown(VkMenu))
+            // 右键按下这一下才查 Alt：按住 Alt 就是"调笔刷尺寸"那套手势，立刻锁死横向
+            if (message == WmRightButtonDown)
             {
-                _axisActive = true;
-                _axisLocked = false;
-                _axisStartX = data.X;
-                _axisStartY = data.Y;
-                _axisLockAt = 0;
+                if (_cfg.PsBrushAxis && IsKeyDown(VkMenu))
+                    ArmAxisLock(data.X, data.Y);
             }
             else if (message == WmRightButtonUp)
             {
-                _axisActive = false;
-                _lockedAxis = 0;
+                EndAxisLock();
             }
 
             return CallNextHookEx(_mouseHook, code, wParam, lParam);
         }
 
-        /// <summary>按住 Alt + 右键拖动时，把鼠标锁到先动起来的那个方向。</summary>
+        /// <summary>
+        /// Alt + 右键按住期间每帧只判断"还在不在这个模式"。纵向的屏蔽由 ClampAxis
+        /// 在指针坐标上完成 —— 程序自己是先算坐标再 SendInput，注入出来的坐标再改 lParam 没用。
+        /// </summary>
         private static void FollowAxis(int x, int y)
         {
-            if (!_cfg.PsBrushAxis || !IsKeyDown(VkRButton))
+            if (!_axisActive)
+                return;
+
+            // Alt 中途松开就退出这个手势；右键抬起由钩子里的 RUp 收尾，
+            // 不再用 GetAsyncKeyState(VK_RBUTTON) 判断 —— 笔侧键注入的按下不一定都落到这个键位上。
+            if (!_cfg.PsBrushAxis || !IsKeyDown(VkMenu))
             {
-                _axisActive = false;
-                _lockedAxis = 0;
+                EndAxisLock();
                 return;
             }
 
-            var now = Environment.TickCount64;
-            var dx = x - _axisStartX;
-            var dy = y - _axisStartY;
-
-            if (!_axisLocked)
-            {
-                if (Math.Abs(dx) <= 5 && Math.Abs(dy) <= 5)
-                    return;
-
-                _axisLocked = true;
-                Interlocked.Increment(ref _axisLockedCount);
-
-                // 先动起来的方向就是锁定的方向，另一个轴固定在起点
-                var lockHorizontal = Math.Abs(dx) >= Math.Abs(dy);
-                _lockedAxis = lockHorizontal ? 1 : 2;
-                _lockScreenX = _axisStartX;
-                _lockScreenY = _axisStartY;
-
-                _axisStartX = x;
-                _axisStartY = y;
-                _axisLockAt = now;
-                return;
-            }
-
-            // 锁定后 600ms 内保持方向，之后再重新判定一次
-            if (now - _axisLockAt > 600)
-            {
-                _axisLockAt = now;
-                _axisStartX = x;
-                _axisStartY = y;
-                return;
-            }
-
-            var horizontal = Math.Abs(dx) >= Math.Abs(dy);
-
-            // SetCursorPos 会在钩子里触发新一轮事件，用标记防递归，并且放到队列里做
-            _axisAdjusting = true;
-            Post(() =>
-            {
-                try
-                {
-                    if (horizontal)
-                        SetCursorPos(x, _axisStartY);
-                    else
-                        SetCursorPos(_axisStartX, y);
-                }
-                finally
-                {
-                    _axisAdjusting = false;
-                }
-            });
+            // 不做 SetCursorPos 纠偏：ClampAxis 已经把 Y 钉死在按下点，
+            // 再往队列里塞 SetCursorPos 只会把注入事件洪水一样刷回来。
         }
 
         /// <summary>Everything 里空格/回车/单击会把文件名塞剪贴板，这里把它撤回去。</summary>
@@ -696,6 +743,10 @@ namespace OpenTabletDriver.Slim
             catch
             {
                 // 复制失败就算了，不要弹窗打扰
+            }
+            finally
+            {
+                Volatile.Write(ref _copyRunning, 0);
             }
         }
 
@@ -954,7 +1005,7 @@ namespace OpenTabletDriver.Slim
             return PostMessage(target, message, wp, lp);
         }
 
-        private static bool SendWheel(int delta, bool horizontal)
+        internal static bool SendWheel(int delta, bool horizontal)
         {
             var inputs = new[]
             {
@@ -1114,6 +1165,9 @@ namespace OpenTabletDriver.Slim
         [DllImport("ntdll.dll")]
         private static extern int NtSetTimerResolution(int desired, bool set, out int actual);
 
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryTimerResolution(out int min, out int max, out int current);
+
         private static bool _active;
 
         public static void Set(bool enable)
@@ -1124,9 +1178,21 @@ namespace OpenTabletDriver.Slim
             try
             {
                 if (enable)
-                    NtSetTimerResolution(5000, true, out _);
+                {
+                    var rc = NtSetTimerResolution(5000, true, out var actual);
+                    NtQueryTimerResolution(out _, out var max, out var current);
+
+                    // 记一行实际拿到多少：如果系统因为 EcoQoS 忽略了这个请求，
+                    // 这里会看到 current 还是 15.6ms —— 那就是"笔卡而鼠标不卡"的根。
+                    OpenTabletDriver.Plugin.Log.Write("Timer",
+                        $"定时器精度 request=0.5ms rc={rc} actual={actual / 10000.0:F2}ms " +
+                        $"current={current / 10000.0:F2}ms max={max / 10000.0:F2}ms",
+                        OpenTabletDriver.Plugin.LogLevel.Debug);
+                }
                 else
+                {
                     NtSetTimerResolution(0, false, out _);
+                }
 
                 _active = enable;
             }
@@ -1145,6 +1211,9 @@ namespace OpenTabletDriver.Slim
         private const uint CfUnicodeText = 13;
         private const uint CfHDrop = 15;
         private const uint GmemMoveable = 0x0002;
+
+        /// <summary>剪贴板是全局独占资源，多个线程同时开会把对方的句柄搞失效。</summary>
+        private static readonly object _clipSync = new object();
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool OpenClipboard(IntPtr owner);
@@ -1170,63 +1239,152 @@ namespace OpenTabletDriver.Slim
         [DllImport("kernel32.dll")]
         private static extern bool GlobalUnlock(IntPtr memory);
 
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        private static extern uint DragQueryFile(IntPtr drop, uint index, StringBuilder? buffer, uint length);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool IsClipboardFormatAvailable(uint format);
+
+        [DllImport("kernel32.dll")]
+        private static extern UIntPtr GlobalSize(IntPtr memory);
 
         public static string? GetText()
         {
-            if (!OpenClipboard(IntPtr.Zero))
-                return null;
-
-            try
+            lock (_clipSync)
             {
-                var handle = GetClipboardData(CfUnicodeText);
-                if (handle == IntPtr.Zero)
-                    return null;
-
-                var pointer = GlobalLock(handle);
-                if (pointer == IntPtr.Zero)
+                if (!OpenClipboard(IntPtr.Zero))
                     return null;
 
                 try
                 {
-                    return Marshal.PtrToStringUni(pointer);
+                    if (!IsClipboardFormatAvailable(CfUnicodeText))
+                        return null;
+
+                    var handle = GetClipboardData(CfUnicodeText);
+                    if (handle == IntPtr.Zero)
+                        return null;
+
+                    var size = GlobalSize(handle);
+                    if (size == UIntPtr.Zero || (ulong)size > 8UL * 1024 * 1024)
+                        return null;
+
+                    var pointer = GlobalLock(handle);
+                    if (pointer == IntPtr.Zero)
+                        return null;
+
+                    try
+                    {
+                        return ReadWideString(pointer, (int)(ulong)size);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(handle);
+                    }
+                }
+                catch
+                {
+                    return null;
                 }
                 finally
                 {
-                    GlobalUnlock(handle);
+                    CloseClipboard();
                 }
             }
-            finally
+        }
+
+        /// <summary>
+        /// 只读锁定块里"能证明范围"的那部分：
+        /// 以前直接用 PtrToStringUni / DragQueryFile，剪贴板里的块一旦不是规范 HDROP
+        /// （Photoshop 之类放来的延迟渲染句柄），就会在 shell32 里访问冲突 -> 整个进程 0xC0000005 退出。
+        /// 这里改成自己按字节边界走，越界就停，绝不把指针交给系统去猜。
+        /// </summary>
+        private static string ReadWideString(IntPtr start, int maxBytes)
+        {
+            var maxChars = maxBytes / 2;
+            var builder = new StringBuilder(maxChars > 4096 ? 4096 : maxChars);
+            for (var i = 0; i < maxChars; i++)
             {
-                CloseClipboard();
+                var ch = (char)Marshal.ReadInt16(start, i * 2);
+                if (ch == '\0')
+                    break;
+                builder.Append(ch);
             }
+
+            return builder.ToString();
+        }
+
+        private static string ReadAnsiString(IntPtr start, int maxBytes)
+        {
+            var builder = new StringBuilder(maxBytes > 4096 ? 4096 : maxBytes);
+            for (var i = 0; i < maxBytes; i++)
+            {
+                var ch = Marshal.ReadByte(start, i);
+                if (ch == 0)
+                    break;
+                builder.Append((char)ch);
+            }
+
+            return builder.ToString();
         }
 
         public static List<string> GetFileList()
         {
             var result = new List<string>();
-            if (!OpenClipboard(IntPtr.Zero))
-                return result;
-
-            try
+            lock (_clipSync)
             {
-                var handle = GetClipboardData(CfHDrop);
-                if (handle == IntPtr.Zero)
+                if (!OpenClipboard(IntPtr.Zero))
                     return result;
 
-                var count = DragQueryFile(handle, 0xFFFFFFFF, null, 0);
-                for (uint i = 0; i < count; i++)
+                try
                 {
-                    var length = DragQueryFile(handle, i, null, 0);
-                    var buffer = new StringBuilder((int)length + 1);
-                    DragQueryFile(handle, i, buffer, (uint)buffer.Capacity);
-                    result.Add(buffer.ToString());
+                    if (!IsClipboardFormatAvailable(CfHDrop))
+                        return result;
+
+                    var handle = GetClipboardData(CfHDrop);
+                    if (handle == IntPtr.Zero)
+                        return result;
+
+                    var size = (ulong)GlobalSize(handle);
+                    if (size < 20 || size > 64UL * 1024 * 1024)
+                        return result;
+
+                    var pointer = GlobalLock(handle);
+                    if (pointer == IntPtr.Zero)
+                        return result;
+
+                    try
+                    {
+                        // DROPFILES 头：pFiles(0) pt(4..12) fNC(12) fWide(16)
+                        var offset = (uint)Marshal.ReadInt32(pointer, 0);
+                        var wide = Marshal.ReadInt32(pointer, 16) != 0;
+                        if (offset < 20 || offset >= size)
+                            return result;
+
+                        var pos = (int)offset;
+                        var limit = (int)size;
+                        while (pos < limit)
+                        {
+                            var text = wide
+                                ? ReadWideString(IntPtr.Add(pointer, pos), limit - pos)
+                                : ReadAnsiString(IntPtr.Add(pointer, pos), limit - pos);
+
+                            if (text.Length == 0)
+                                break;
+
+                            result.Add(text);
+                            pos += wide ? (text.Length + 1) * 2 : text.Length + 1;
+                        }
+                    }
+                    finally
+                    {
+                        GlobalUnlock(handle);
+                    }
                 }
-            }
-            finally
-            {
-                CloseClipboard();
+                catch
+                {
+                    // 读不出来就当没有，绝不把异常扩到进程级
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
             }
 
             return result;
@@ -1234,31 +1392,34 @@ namespace OpenTabletDriver.Slim
 
         public static bool SetText(string text)
         {
-            if (!OpenClipboard(IntPtr.Zero))
-                return false;
-
-            try
+            lock (_clipSync)
             {
-                EmptyClipboard();
-
-                var bytes = (text.Length + 1) * 2;
-                var memory = GlobalAlloc(GmemMoveable, (UIntPtr)(uint)bytes);
-                if (memory == IntPtr.Zero)
+                if (!OpenClipboard(IntPtr.Zero))
                     return false;
 
-                var pointer = GlobalLock(memory);
-                if (pointer == IntPtr.Zero)
-                    return false;
+                try
+                {
+                    EmptyClipboard();
 
-                Marshal.Copy(text.ToCharArray(), 0, pointer, text.Length);
-                Marshal.WriteInt16(pointer, text.Length * 2, 0);
-                GlobalUnlock(memory);
+                    var bytes = (text.Length + 1) * 2;
+                    var memory = GlobalAlloc(GmemMoveable, (UIntPtr)(uint)bytes);
+                    if (memory == IntPtr.Zero)
+                        return false;
 
-                return SetClipboardData(CfUnicodeText, memory) != IntPtr.Zero;
-            }
-            finally
-            {
-                CloseClipboard();
+                    var pointer = GlobalLock(memory);
+                    if (pointer == IntPtr.Zero)
+                        return false;
+
+                    Marshal.Copy(text.ToCharArray(), 0, pointer, text.Length);
+                    Marshal.WriteInt16(pointer, text.Length * 2, 0);
+                    GlobalUnlock(memory);
+
+                    return SetClipboardData(CfUnicodeText, memory) != IntPtr.Zero;
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
             }
         }
     }

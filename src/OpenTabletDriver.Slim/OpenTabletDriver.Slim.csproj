@@ -11,6 +11,13 @@
     <RootNamespace>OpenTabletDriver.Slim</RootNamespace>
     <!-- exe 自己的图标（资源管理器/任务栏看到的那一个） -->
     <ApplicationIcon>app.ico</ApplicationIcon>
+
+    <!-- 单文件发布的硬要求：原生库（libSkiaSharp / libHarfBuzzSharp / av_libglesv2）必须真的进包，
+         并在启动时释放到磁盘。少了这个开关，publish 出来只有一个 exe，拷到别处一开窗就是
+         HarfBuzzSharp DllNotFoundException —— 表现正是"点托盘、点菜单都唤不出窗口"。
+         写在工程里而不是只靠命令行，省得下次又漏。 -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -42,5 +49,15 @@
                       LogicalName="Wintab32.dll"
                       Condition="Exists('..\..\shim\assets\Wintab32.dll')" />
   </ItemGroup>
+
+  <!-- 发布时把特权助手一起拷到 helper\ 子目录（先单独 publish src\OtdHelper，再 publish 本工程）。
+       它和主程序各自都是 self-contained，运行时文件同放在一个目录会互相盖掉，所以必须分目录。 -->
+  <Target Name="CopyHelperExe" AfterTargets="Publish">
+    <ItemGroup>
+      <HelperOutput Include="..\OtdHelper\bin\$(Configuration)\net8.0\win-x64\publish\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(HelperOutput)" DestinationFolder="$(PublishDir)helper" SkipUnchangedFiles="true"
+          Condition="'@(HelperOutput)' != ''" />
+  </Target>
 
 </Project>

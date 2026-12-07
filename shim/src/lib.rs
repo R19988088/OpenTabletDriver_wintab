@@ -18,6 +18,10 @@ use windows_sys::Win32::{
         },
         SystemInformation::GetTickCount,
         SystemServices::DLL_PROCESS_ATTACH,
+        Threading::{
+            CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer,
+            WaitForSingleObject, THREAD_PRIORITY_HIGHEST,
+        },
     },
     UI::Input::KeyboardAndMouse::{
         mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -506,7 +510,7 @@ const TU_CIRCLE: u32 = 3;
 /// Stamped into every diagnostic log so a log can be tied to the exact binary
 /// that produced it. If a log lacks this marker, the process is still running
 /// an older Wintab32.dll.
-const SHIM_BUILD: &str = "20261114-z80";
+const SHIM_BUILD: &str = "20261201-hires";
 
 /// How long a context may go without a consume call before the notifier treats
 /// the application as "away" and stops mirroring every sample into WT_PACKET.
@@ -1301,6 +1305,11 @@ fn inject_pen_tick() {
 
 /// Background pump: mirrors new shared-memory samples into WT_PACKET messages
 /// for message-driven applications, which never call WTPacketsGet on their own.
+/// `CreateWaitableTimerExW` flag: keep a fine-grained clock for this timer
+/// without asking the whole system to change its timer resolution.
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
+
 fn start_notifier() {
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -1309,12 +1318,47 @@ fn start_notifier() {
     }
 
     std::thread::spawn(|| {
+        // 4 ms is 250 Hz: one notifier tick for every packet a 200 Hz tablet
+        // can produce. Polling at 2 ms only let the shim outrun the
+        // application and pile messages on its queue.
+        //
+        // The cadence has to survive a process that never asks for a finer
+        // clock: thread::sleep() is rounded to the host process's default
+        // 15.6 ms tick, which silently turns the 250 Hz pump into a 64 Hz one
+        // and lets the shared ring build a backlog whenever the application is
+        // busy. A high-resolution waitable timer keeps the intended grid, and
+        // HIGHEST stops the wake from queueing behind the application's own
+        // threads when the machine is saturated. Fall back to the plain sleep
+        // on any failure so an older system still works.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                0,
+            )
+        };
+        let mut use_timer = !timer.is_null();
+        if use_timer {
+            let due: i64 = 0;
+            let armed = unsafe { SetWaitableTimer(timer, &due, 4, None, ptr::null(), 0) };
+            if armed == 0 {
+                use_timer = false;
+            }
+        }
+
         let mut display_check = unsafe { GetTickCount() };
         loop {
-            // 4 ms is 250 Hz: one notifier tick for every packet a 200 Hz tablet
-            // can produce. Polling at 2 ms only let the shim outrun the
-            // application and pile messages on its queue.
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            if use_timer {
+                unsafe {
+                    WaitForSingleObject(timer, WAIT_INFINITE);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
             let now = unsafe { GetTickCount() };
 
             // A screen plugged in or unplugged must be seen without restarting

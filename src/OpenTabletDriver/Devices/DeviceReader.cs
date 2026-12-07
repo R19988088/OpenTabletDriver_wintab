@@ -18,7 +18,10 @@ namespace OpenTabletDriver.Devices
             {
                 Name = "OpenTabletDriver Device Reader",
                 IsBackground = true,
-                Priority = ThreadPriority.AboveNormal
+                // Highest 只是兜底；真正有用的是 Main() 里的 MMCSS 登记。
+                // 两者叠加：MMCSS 负责"满载时按周期拿到 CPU"，Highest 负责
+                // 配置文件之外的普通抢占（例如别的进程开了一堆 AboveNormal 线程）。
+                Priority = ThreadPriority.Highest
             };
         }
 
@@ -92,6 +95,16 @@ namespace OpenTabletDriver.Devices
             }
         }
 
+        /// <summary>
+        /// 最近一次真正读到报文的时刻（Environment.TickCount64）。
+        /// 睡眠/无线断链后句柄会变成"能读但永远超时"的僵尸，Read() 只返回空数组、
+        /// <see cref="Connected"/> 一直是 true，Disconnected 永远不会触发；
+        /// 上层只能靠这个时间戳判死。
+        /// </summary>
+        public long LastReportTicks => System.Threading.Interlocked.Read(ref _lastReportTicks);
+
+        private long _lastReportTicks = Environment.TickCount64;
+
         protected virtual void Start()
         {
             if (!initialized)
@@ -104,6 +117,16 @@ namespace OpenTabletDriver.Devices
         protected void Main()
         {
             byte[]? data = null;
+
+            // 报文线程是整条链路的"起跑线"：它被 CPU 抢占耽误 10ms，笔就晚 10ms 才动。
+            // 只靠 AboveNormal 在满载时排不上队，所以登记 MMCSS（多媒体调度类，见 Avrt），
+            // 拿一份受保护的 CPU 配额。取不到也没关系，退回原来的普通优先级。
+            var mmcss = OpenTabletDriver.Native.Windows.Avrt.Enter();
+
+            // 线程级再关一次 EcoQoS：系统把这支常驻程序当"后台"时，会单独给线程降速，
+            // 进程级设置不一定跟着线程走。失败无所谓，只是少一层保险。
+            OpenTabletDriver.Native.Windows.ProcessQos.ApplyToCurrentThread();
+
             try
             {
                 Connected = true;
@@ -115,6 +138,8 @@ namespace OpenTabletDriver.Devices
 
                     // 空数组代表"这次超时没数据"，不是错误，继续等下一包。
                     if (data.Length == 0) continue;
+
+                    System.Threading.Interlocked.Exchange(ref _lastReportTicks, Environment.TickCount64);
 
                     TrackRate();
 
@@ -160,6 +185,7 @@ namespace OpenTabletDriver.Devices
             finally
             {
                 Connected = false;
+                OpenTabletDriver.Native.Windows.Avrt.Leave(mmcss);
             }
         }
 
@@ -230,75 +256,97 @@ namespace OpenTabletDriver.Devices
             return _dataDir;
         }
 
-        private long _statWindowStart = Environment.TickCount64;
+        private long _statWindowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         private long _statCount;
         private long _statTotal;
-        private readonly double[] _statIntervals = new double[256];
-        private int _statIntervalCount;
-        private int _statIntervalIndex;
-        private long _statLastMs;
+        private long _statLastTicks;
+        private long _statMaxUs;
+        private bool _statDirReady;
+        // 0..64 = 每 0.25ms 一格（覆盖 0~16ms），65 = ≥16ms
+        private readonly int[] _statBins = new int[66];
 
         /// <summary>
-        /// 每秒记一行真实上报率（rate-&lt;pid&gt;.log）：直接给出 pps 和包间隔分位。
-        /// 这是给我们自己看的性能证据，200pps 约等于 avg=5.0ms。
+        /// 每 3 秒记一行真实上报率（rate-&lt;pid&gt;.log）：pps、平均间隔、p95、最大间隔。
+        ///
+        /// 计时必须用 QPC（Stopwatch），不能用 Environment.TickCount64：
+        /// 后者的分辨率就是 15.6ms，5ms 一个的包会被量化成"0ms/16ms"两档，
+        /// 于是 p95 永远显示 16 —— 那不是抖动，是尺子太粗。这一版之前正是因为
+        /// 用了 TickCount，才把"看起来 16ms"当成真抖动，白查了一轮。
+        ///
+        /// 直方图每个窗口清零：旧的 256 个间隔是环形复用的，笔停一会儿以后
+        /// 里面全是 2s 的待机心跳，真正的抖动会被这些旧值盖掉。
         /// </summary>
         private void TrackRate()
         {
-            var now = Environment.TickCount64;
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            var frequency = System.Diagnostics.Stopwatch.Frequency;
 
-            if (_statLastMs > 0)
+            if (_statLastTicks > 0)
             {
-                var delta = now - _statLastMs;
-                if (delta > 0 && delta < 5000)
+                var deltaTicks = now - _statLastTicks;
+                if (deltaTicks > 0 && deltaTicks < frequency * 5)
                 {
-                    _statIntervals[_statIntervalIndex] = delta;
-                    _statIntervalIndex = (_statIntervalIndex + 1) % _statIntervals.Length;
-                    if (_statIntervalCount < _statIntervals.Length)
-                        _statIntervalCount++;
+                    var us = deltaTicks * 1_000_000L / frequency;
+                    if (us > 0)
+                    {
+                        var bin = us < 64_000 ? (int)(us / 250) : 65;
+                        _statBins[bin]++;
+                        if (us > _statMaxUs)
+                            _statMaxUs = us;
+                    }
                 }
             }
 
-            _statLastMs = now;
+            _statLastTicks = now;
             _statCount++;
             _statTotal++;
 
-            var window = now - _statWindowStart;
-            if (window < 1000)
-                return;
-
-            if (window < 3000)
+            var windowUs = (now - _statWindowTicks) * 1_000_000L / frequency;
+            if (windowUs < 3_000_000)
                 return;
 
             try
             {
-                var avg = 0.0;
-                var max = 0.0;
-                var p95 = 0.0;
+                var samples = 0;
+                for (var i = 0; i < _statBins.Length; i++)
+                    samples += _statBins[i];
 
-                if (_statIntervalCount > 4)
+                var avg = samples > 0 ? windowUs / 1000.0 / samples : 0;
+                var p95 = 0.0;
+                if (samples > 0)
                 {
-                    var copy = new double[_statIntervalCount];
-                    Array.Copy(_statIntervals, copy, _statIntervalCount);
-                    Array.Sort(copy);
-                    foreach (var v in copy)
-                        avg += v;
-                    avg /= copy.Length;
-                    max = copy[copy.Length - 1];
-                    p95 = copy[(int)(copy.Length * 0.95)];
+                    var target = samples * 95 / 100;
+                    var cumulative = 0;
+                    for (var i = 0; i < _statBins.Length; i++)
+                    {
+                        cumulative += _statBins[i];
+                        if (cumulative >= target)
+                        {
+                            p95 = i < 65 ? (i + 1) * 0.25 : 16.0;
+                            break;
+                        }
+                    }
                 }
 
-                var line = $"{DateTime.Now:HH:mm:ss} rate={_statCount * 1000.0 / window:F1}/s " +
-                           $"avg={avg:F2}ms p95={p95:F2}ms max={max:F1}ms total={_statTotal}";
+                var line = $"{DateTime.Now:HH:mm:ss} rate={_statCount * 1_000_000.0 / windowUs:F1}/s " +
+                           $"avg={avg:F2}ms p95={p95:F2}ms max={_statMaxUs / 1000.0:F2}ms total={_statTotal}";
 
-                System.IO.File.AppendAllText(
-                    System.IO.Path.Combine(DataDir(), $"rate-{Environment.ProcessId}.log"),
-                    line + Environment.NewLine);
+                var dir = DataDir();
+                if (!_statDirReady)
+                {
+                    Directory.CreateDirectory(dir);
+                    _statDirReady = true;
+                }
+
+                AsyncFileLog.Append(Path.Combine(dir, $"rate-{Environment.ProcessId}.log"), line + Environment.NewLine);
             }
             catch
             {
             }
 
-            _statWindowStart = now;
+            Array.Clear(_statBins, 0, _statBins.Length);
+            _statMaxUs = 0;
+            _statWindowTicks = now;
             _statCount = 0;
         }
 

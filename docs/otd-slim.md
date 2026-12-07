@@ -822,9 +822,21 @@ Win11 22H2+ 三个属性都生效，标题栏就是指定的深灰；Win10 只�
 `data\wacom-state.ini`（`服务名=Start数值`，比如 `WTabletServicePro=2`）。
 恢复就是按记录的原值 `sc config start= auto|demand` ＋ `sc start`，成功后删掉记录。
 
-只动用户态服务（`Type & 0x30`），不碰内核驱动：这台机器上
-`WacomPen` / `WacHidRouterPro` / `wacomrouterfilter` 都是内核驱动，
-禁用要重启才生效，硬改反而把 Wacom 装好的驱动弄坏。
+**v51 补上的关键一步**：只停服务和换 Wintab32.dll 不够。Wacom 6.x 重装后，
+`wachidrouter_pro.inf` / `wacomrouterfilter.inf` 会把 `MI_00` / `MI_02` 重新绑到 Wacom 的
+HID 路由/过滤驱动上，OTD 读到的报告变成 193 字节，`FeatureInitReport 02-02` 也被拦下，
+于是界面表现为"接管完成但板子断开"。接管现在会把这两个驱动包用
+`pnputil /export-driver` 留底到 `data\wacom-driver-backup\`，再
+`pnputil /delete-driver /uninstall /force` + `pnputil /scan-devices`，让设备回落
+`input.inf / HidUsb`；顺手清掉历史 Zadig/libwdi 的 `wacom_intuos_pro_m_(interface_*)`
+WinUSB 包，避免 `MI_02` 落回 WinUSB 丢辅助设备。恢复时用留底 INF
+`pnputil /add-driver /install` 把驱动装回，再按状态文件恢复服务启动类型。
+`sc.exe` 的 `start=` 只认 `boot/system/auto/demand/disabled` 关键字，不认数字，
+状态文件仍存数字，执行时做映射。
+
+驱动包操作和用户态服务不同：它需要管理员权限、会短暂让设备重新枚举，所以
+UI 点击前先 `SlimHost.ReleaseDriver` 放掉句柄，完成后 `Rebind(true, fullDetect:true)`
+自动重新检测；CLI / helper 路径同样先释放再操作。
 
 脚本用 UTF-8 **带 BOM** 写到 `%TEMP%` 再用 `runas` 跑（和装 Wintab32.dll 同一套写法），
 结果读 `%TEMP%\otd-wacom-<HHmmss>.txt` 回填到胶囊下面一行，不弹窗。

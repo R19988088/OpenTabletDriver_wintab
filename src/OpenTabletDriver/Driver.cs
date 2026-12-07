@@ -52,6 +52,7 @@ namespace OpenTabletDriver
             lock (_detectSync)
             {
                 DeviceStringCache = []; // reset cache on redetect
+                _endpointCache = null;
 
                 bool success = false;
 
@@ -88,6 +89,7 @@ namespace OpenTabletDriver
                 _inputDeviceTrees = treeBuilder.ToImmutable();
                 DisposeDevices(oldDevices);
                 TabletsChanged?.Invoke(this, Tablets);
+                _endpointCache = null;
 
                 if (!success)
                 {
@@ -96,6 +98,66 @@ namespace OpenTabletDriver
 
                 return success;
             }
+        }
+
+        /// <summary>
+        /// 只按一张已知配置重新匹配（睡眠唤醒 / 拔插回来自愈用）。
+        /// Detect() 会把整张配置表扫一遍，每张配置都要做一次完整 HID 枚举，
+        /// 四百多张下来要好几秒；这里只匹配那一张，耗时降到几百毫秒。
+        /// 匹配失败（换了设备/型号）时返回 false，调用方再退回完整 Detect。
+        /// </summary>
+        public bool TryRestore(TabletConfiguration configuration)
+        {
+            lock (_detectSync)
+            {
+                DeviceStringCache = [];
+                _endpointCache = null;
+
+                try
+                {
+                    var tree = Match(configuration);
+                    if (tree == null)
+                        return false;
+
+                    tree.Disconnected += (sender, e) =>
+                    {
+                        tree.OutputMode?.Dispose();
+
+                        Unsafe.SkipInit(out ImmutableArray<InputDeviceTree> updatedTrees);
+                        ImmutableInterlocked.Update(ref _inputDeviceTrees, (trees, t) =>
+                        {
+                            updatedTrees = trees.Remove(t);
+                            return updatedTrees;
+                        }, tree);
+
+                        TabletsChanged?.Invoke(this, updatedTrees.Select(c => c.CreateReference()));
+                    };
+
+                    var oldDevices = _inputDeviceTrees;
+                    _inputDeviceTrees = ImmutableArray.Create(tree);
+                    DisposeDevices(oldDevices);
+                    TabletsChanged?.Invoke(this, Tablets);
+
+                    Log.Write("Detect", $"Restored tablet '{configuration.Name}'");
+                    return true;
+                }
+                finally
+                {
+                    _endpointCache = null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 一次 Detect / TryRestore 里只枚举一遍 HID 设备。
+        /// CompositeDeviceHub.GetDevices() 每次都是一次完整的设备枚举，
+        /// 每张配置、每个标识符都调一遍会白白多花好几秒。
+        /// </summary>
+        private IDeviceEndpoint[]? _endpointCache;
+
+        private IDeviceEndpoint[] Endpoints()
+        {
+            return _endpointCache ??= CompositeDeviceHub.GetDevices().ToArray();
         }
 
         protected virtual InputDeviceTree? Match(TabletConfiguration config)
@@ -173,7 +235,7 @@ namespace OpenTabletDriver
 
         private IDeviceEndpoint[] GetMatchingDevices(TabletConfiguration configuration, DeviceIdentifier identifier)
         {
-            return [.. from device in CompositeDeviceHub.GetDevices()
+            return [.. from device in Endpoints()
                    where identifier.VendorID == device.VendorID
                    where identifier.ProductID == device.ProductID
                    where device.CanOpen

@@ -40,6 +40,98 @@ namespace OpenTabletDriver.Slim
         public string Barrel1Custom { get; set; } = string.Empty;
         public string Barrel2Custom { get; set; } = string.Empty;
 
+        /// <summary>
+        /// 触控环总开关。默认关：环转多少格都不产生滚轮/缩放/旋转，
+        /// 免得一碰环就滚页面。打开之后环的功能由 RingFunction 决定。
+        /// </summary>
+        public bool RingEnabled { get; set; }
+
+        /// <summary>触控环当前功能，取值见 RingCycle。</summary>
+        public string RingFunction { get; set; } = "滚轮";
+
+        /// <summary>
+        /// 数位板上 8 个 ExpressKey 的动作：0..3 是触控环上排（从左到右），
+        /// 4..7 是下排（从左到右）。和笔一样点一下换内置动作，＋ 录自定义。
+        /// </summary>
+        public string[] AuxKeys { get; set; } = EmptyAux("无");
+
+        /// <summary>8 个 ExpressKey 的自定义按键，空字符串表示没用自定义。</summary>
+        public string[] AuxCustom { get; set; } = EmptyAux(string.Empty);
+
+        /// <summary>触控环中间那个圆按键（0x11 报文的 WheelButtons[0]）的动作。</summary>
+        public string CenterKey { get; set; } = "无";
+
+        /// <summary>中心键的自定义按键，空字符串表示没用自定义。</summary>
+        public string CenterCustom { get; set; } = string.Empty;
+
+        /// <summary>ExpressKey 个数（PTH-660 是上 4 + 下 4）。</summary>
+        public const int AuxButtonCount = 8;
+
+        /// <summary>触控环可以循环切换的功能。</summary>
+        public static readonly string[] RingCycle =
+        {
+            "滚轮", "缩放", "旋转", "无"
+        };
+
+        private static string[] EmptyAux(string fill)
+        {
+            var result = new string[AuxButtonCount];
+            for (var i = 0; i < result.Length; i++)
+                result[i] = fill;
+            return result;
+        }
+
+        /// <summary>数组长度不对（旧配置、被手改过）时补齐成 8 项，越界一律当默认值。</summary>
+        private static string[] Fit(string[]? source, string fallback)
+        {
+            var result = new string[AuxButtonCount];
+            for (var i = 0; i < result.Length; i++)
+                result[i] = source != null && i < source.Length && !string.IsNullOrEmpty(source[i])
+                    ? source[i]
+                    : fallback;
+            return result;
+        }
+
+        private void EnsureAux()
+        {
+            if (AuxKeys is not { Length: AuxButtonCount })
+                AuxKeys = Fit(AuxKeys, "无");
+            if (AuxCustom is not { Length: AuxButtonCount })
+                AuxCustom = Fit(AuxCustom, string.Empty);
+        }
+
+        public string AuxKeyAt(int index)
+        {
+            EnsureAux();
+            return index >= 0 && index < AuxButtonCount ? AuxKeys[index] : "无";
+        }
+
+        public void SetAuxKey(int index, string value)
+        {
+            EnsureAux();
+            if (index >= 0 && index < AuxButtonCount)
+                AuxKeys[index] = value;
+        }
+
+        public string AuxCustomAt(int index)
+        {
+            EnsureAux();
+            return index >= 0 && index < AuxButtonCount ? AuxCustom[index] : string.Empty;
+        }
+
+        public void SetAuxCustom(int index, string value)
+        {
+            EnsureAux();
+            if (index >= 0 && index < AuxButtonCount)
+                AuxCustom[index] = value;
+        }
+
+        public static string NextRing(string current)
+        {
+            var index = Array.IndexOf(RingCycle, current);
+            return RingCycle[(index < 0 ? 0 : index + 1) % RingCycle.Length];
+        }
+
         /// <summary>可以循环切换的动作，按顺序点一下就换下一个。</summary>
         public static readonly string[] Cycle =
         {

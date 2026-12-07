@@ -155,6 +155,15 @@ namespace OpenTabletDriver.Wintab
             tabletY = (int)Math.Round(raw.Y);
             hasTabletPosition = true;
 
+            // Alt+右键锁轴期间：把数位板坐标的纵向也钉在按下那一刻。
+            // 之前只夹了鼠标注入那一路，Wintab 共享内存里纵向还是活的，
+            // PS 从 Wintab 看到的仍是上下位移（不透明度那条路没真正堵住）。
+            if (axisFrozen && !axisFrozenYValid)
+            {
+                axisFrozenTabletY = tabletY;
+                axisFrozenYValid = true;
+            }
+
             // Record only; Flush() publishes, once per report.
             //
             // This used to publish here as well, because an older pipeline never
@@ -168,7 +177,7 @@ namespace OpenTabletDriver.Wintab
             // queue replacements that make a WTPacket(serial) consumer miss.
         }
 
-        internal static int SetPressureCalls, SetPositionCalls, FlushCalls, PublishCalls;
+        internal static int SetPressureCalls, SetPositionCalls, FlushCalls, PublishCalls, SkipPublishCalls;
 
         public void SetPressure(float percentage)
         {
@@ -332,7 +341,35 @@ namespace OpenTabletDriver.Wintab
             var maxX = buffer.Width;
             var maxY = buffer.Height;
             var x = Math.Clamp(tabletX, 0, maxX);
-            var y = Math.Clamp(tabletY, 0, maxY);
+            var y = Math.Clamp(axisFrozen && axisFrozenYValid ? axisFrozenTabletY : tabletY, 0, maxY);
+
+            // 输出只跟距离走：压力、按键、范围这些应用真正要用的状态没变时，
+            // 笔在屏幕上挪不到 MinStepPixels 就不发这一包。
+            // 倾斜/旋转不单独出包（稍微抖动一下就会把这道门彻底废掉，
+            // 实测那样 pub 还是等于 reports），它们搭下一包的车一起发。
+            //
+            // 例外：Alt+右键锁轴期间整条闸放行。那一刻 PS 是拿这条流去刷
+            // "笔刷尺寸" HUD 的，丢包就等于肉眼可见的迟钝（实测每秒 200 条里
+            // 丢了 200 条，HUD 每十几毫秒才动一下）。
+            var stepPx = axisFrozen ? 0f : MinStepPixels;
+            if (stepPx > 0f && hasPublished && pressure == lastPubPressure &&
+                buttonState == lastPubButtons && inRange == lastPubInRange)
+            {
+                var pxX = (x - lastPubX) * (display.X / Math.Max(1, maxX));
+                var pxY = (y - lastPubY) * (display.Y / Math.Max(1, maxY));
+                if (pxX * pxX + pxY * pxY < stepPx * stepPx)
+                {
+                    SkipPublishCalls++;
+                    return;
+                }
+            }
+
+            lastPubX = x;
+            lastPubY = y;
+            lastPubPressure = pressure;
+            lastPubButtons = buttonState;
+            lastPubInRange = inRange;
+            hasPublished = true;
 
             buffer.Publish(x, y, pressure, tiltX, tiltY, rotation, buttonState, inRange);
 
@@ -355,6 +392,40 @@ namespace OpenTabletDriver.Wintab
 
         private static bool firstPressureLogged;
         private uint lastLoggedButtons = 0xFF;
+
+        /// <summary>
+        /// 输出最小步长（屏幕像素）。>0 时共享内存只按距离出点，0 = 每帧都发。
+        /// 由宿主按 tweaks.json 里的 MinOutputStep 设置。
+        /// </summary>
+        public static float MinStepPixels;
+
+        private static volatile bool axisFrozen;
+        private static volatile bool axisFrozenYValid;
+        private static int axisFrozenTabletY;
+
+        /// <summary>
+        /// Alt+右键锁轴开始：纵向钉在按下那一刻的数位板坐标，并且锁轴期间不做距离过滤。
+        /// 由宿主的快捷键引擎在按下/抬起时通知。
+        /// </summary>
+        public static void BeginAxisFreeze()
+        {
+            axisFrozenYValid = false;
+            axisFrozen = true;
+        }
+
+        public static void EndAxisFreeze()
+        {
+            axisFrozen = false;
+            axisFrozenYValid = false;
+        }
+
+        public static bool AxisFrozen => axisFrozen;
+
+        private int lastPubX, lastPubY;
+        private uint lastPubPressure;
+        private uint lastPubButtons;
+        private bool lastPubInRange;
+        private bool hasPublished;
 
         public void Dispose()
         {

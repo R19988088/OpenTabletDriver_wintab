@@ -14,6 +14,18 @@ namespace OpenTabletDriver.Slim
         /// <summary>反向（自然）滚动：滚轮上下左右全反过来。</summary>
         public bool InvertScroll { get; set; } = true;
 
+        /// <summary>平滑滚动：整格滚轮拆成小增量补发，曲线照抄 macOS 版 SnapClick。</summary>
+        public bool SmoothScroll { get; set; } = true;
+
+        /// <summary>每格滚动距离（1 = 系统原本一格）。</summary>
+        public double SmoothScrollDistance { get; set; } = 1.0;
+
+        /// <summary>平滑度（毫秒），越大尾巴越长。</summary>
+        public int SmoothScrollDuration { get; set; } = 180;
+
+        /// <summary>滚动加速：连续快转时额外放大，0 = 不加速。</summary>
+        public double SmoothScrollAcceleration { get; set; } = 0.7;
+
         /// <summary>低延迟模式：把系统计时器精度提到 0.5ms。</summary>
         public bool TimerResolution { get; set; } = true;
 
@@ -31,6 +43,12 @@ namespace OpenTabletDriver.Slim
 
         /// <summary>Alt + 右键拖动时把鼠标锁在单方向（PS 调笔刷尺寸用）。</summary>
         public bool PsBrushAxis { get; set; } = true;
+
+        /// <summary>
+        /// 笔的输出最小步长（屏幕像素）。输出只跟距离走：笔没动够这个距离就不发点，
+        /// 所以停笔、慢笔的时候输出自然变少；0 = 每帧都发（旧行为）。
+        /// </summary>
+        public double MinOutputStep { get; set; } = 1.0;
 
         /// <summary>在 Everything 里不让空格/回车/单击把文件名塞进剪贴板。</summary>
         public bool EverythingGuard { get; set; } = true;

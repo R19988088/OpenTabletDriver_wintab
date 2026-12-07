@@ -136,7 +136,8 @@ namespace OpenTabletDriver.Wintab
                 $"STAT reports={_reports} pressured={_pressured} maxP={_maxPressure} " +
                 $"lastP={_lastPressure} lastKind={_lastKind} " +
                 $"pos={WintabPointer.SetPositionCalls} pres={WintabPointer.SetPressureCalls} " +
-                $"flush={WintabPointer.FlushCalls} pub={WintabPointer.PublishCalls}");
+                $"flush={WintabPointer.FlushCalls} pub={WintabPointer.PublishCalls} " +
+                $"skip={WintabPointer.SkipPublishCalls} step={WintabPointer.MinStepPixels:0.##}");
         }
 
         private void SyncDisplay()

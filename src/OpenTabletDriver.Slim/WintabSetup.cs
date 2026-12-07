@@ -191,6 +191,19 @@ namespace OpenTabletDriver.Slim
                     return (true, "已经是最新版本");
             }
 
+            // 特权助手在跑就交给它：这条路径全程零 UAC（程序本身已经是 asInvoker）
+            var helper = HelperClient.Call("wintab-install", 25000);
+            if (helper.Reached)
+            {
+                if (helper.Ok)
+                    return (true, helper.Message);
+
+                if (Detect() == WintabState.Ours)
+                    return (true, "已安装到 System32");
+
+                // 助手在、但没装成（System32 被独占之类）：退回下面一条条试的老路
+            }
+
             // 先直接拷一次：程序本身是管理员运行时，这一步就能过，不用弹 UAC
             try
             {
