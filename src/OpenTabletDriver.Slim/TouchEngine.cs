@@ -420,8 +420,11 @@ namespace OpenTabletDriver.Slim
 
             if (falsePalmPair)
             {
-                // 这次不是双指手势，清掉手势状态并允许剩下的单指接管。
-                ResetTouchState();
+                // 这次不是双指手势：只清手势基准，不能把单指跟踪也清掉。
+                // 中间区域手掌点常和手指一起上报，之前每包 ResetTouchState()
+                // 会把单指上一包位置抹掉，手指一恢复就重新起算，表现为中间不跟手
+                // 或光标突然跳。保留 _singleActive/_singlePrev，让剩下的手指继续走。
+                ResetGestureState();
                 _suppressSingleUntilClear = false;
             }
 
@@ -662,6 +665,21 @@ namespace OpenTabletDriver.Slim
         /// </summary>
         private void ResetTouchState()
         {
+            ResetGestureState();
+            _singleActive = false;
+            _singleMoved = false;
+            _singleHasPrev = false;
+            _suppressSingleUntilClear = false;
+            TouchMoveReset?.Invoke();
+            _lastPointPositions.Clear();
+        }
+
+        /// <summary>
+        /// 只清手势/缩放状态，不动单指跟踪和上一包位置。
+        /// 手掌点和手指同时上报时走这里，避免每包都打断单指。
+        /// </summary>
+        private void ResetGestureState()
+        {
             _gesturePoints = 0;
             _gestureFired = false;
             _lastDistance = 0f;
@@ -671,12 +689,6 @@ namespace OpenTabletDriver.Slim
             _gestureBStart = Vector2.Zero;
             _gestureStartTicks = 0;
             _gestureConfirmed = false;
-            _singleActive = false;
-            _singleMoved = false;
-            _singleHasPrev = false;
-            _suppressSingleUntilClear = false;
-            TouchMoveReset?.Invoke();
-            _lastPointPositions.Clear();
         }
 
         private void Undo()
