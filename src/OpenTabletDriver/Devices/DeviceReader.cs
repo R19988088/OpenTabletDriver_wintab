@@ -290,7 +290,7 @@ namespace OpenTabletDriver.Devices
                     var us = deltaTicks * 1_000_000L / frequency;
                     if (us > 0)
                     {
-                        var bin = us < 64_000 ? (int)(us / 250) : 65;
+                        var bin = us <= 16_000 ? (int)(us / 250) : 65;
                         _statBins[bin]++;
                         if (us > _statMaxUs)
                             _statMaxUs = us;
