@@ -1,25 +1,52 @@
 ' ============================================================
-'  OTD 看护脉冲（计划任务每 5 分钟跑一次）
-'  用 wscript 跑，全程不创建控制台窗口 —— 之前用 cmd /c 每次都会闪一下黑窗
-'  看护还在就什么都不做；不在了就用隐藏窗口把它拉起来
+'  OTD watchdog pulse (Task Scheduler, every 5 minutes)
+'  Runs under wscript so no console window ever appears.
+'  Rules:
+'    watchdog running   -> nothing
+'    OTD running        -> nothing (watchdog cannot adopt it)
+'    both gone          -> start watchdog hidden, it starts OTD
+'    watchdog exe gone  -> exit silently (never raise a WSH dialog)
+'  The exe is looked up next to this script, so the pair must be
+'  copied together into the app folder (D:\app\OpenTabletDriver).
 ' ============================================================
 Option Explicit
 
-Dim wmi, procs, shell, logPath, fso, logFile
-Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name='OtdWatchdog.exe'")
+Dim fso, shell, here, exePath, logPath
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
 
-If procs.Count = 0 Then
-    Set shell = CreateObject("WScript.Shell")
-    ' 0 = 隐藏窗口；False = 不等待
-    On Error Resume Next
-    shell.Run """D:\app\OpenTabletDriver\OtdWatchdog.exe""", 0, False
-    If Err.Number <> 0 Then
-        logPath = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\OTD-startup-cleanup.log"
-        Set fso = CreateObject("Scripting.FileSystemObject")
-        Set logFile = fso.OpenTextFile(logPath, 8, True)
-        logFile.WriteLine Now & " watchdog pulse: start failed " & Err.Description
-        logFile.Close
-    End If
-    On Error GoTo 0
+here = fso.GetParentFolderName(WScript.ScriptFullName)
+exePath = fso.BuildPath(here, "OtdWatchdog.exe")
+
+If ProcRunning("OtdWatchdog.exe") Then WScript.Quit 0
+If ProcRunning("OpenTabletDriver.Slim.exe") Then WScript.Quit 0
+If Not fso.FileExists(exePath) Then WScript.Quit 0
+
+On Error Resume Next
+shell.Run Chr(34) & exePath & Chr(34), 0, False
+If Err.Number <> 0 Then
+    Log "start failed " & Err.Number & " " & Err.Description
 End If
+On Error GoTo 0
+
+WScript.Quit 0
+
+Function ProcRunning(procName)
+    Dim query
+    ProcRunning = False
+    On Error Resume Next
+    Set query = GetObject("winmgmts:\\.\root\cimv2").ExecQuery _
+        ("SELECT ProcessId FROM Win32_Process WHERE Name='" & procName & "'")
+    If Err.Number = 0 Then ProcRunning = (query.Count > 0)
+    On Error GoTo 0
+End Function
+
+Sub Log(text)
+    On Error Resume Next
+    logPath = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\OTDWintab\pulse.log"
+    Dim file
+    Set file = fso.OpenTextFile(logPath, 8, True)
+    file.WriteLine Now & " " & text
+    file.Close
+    On Error GoTo 0
+End Sub

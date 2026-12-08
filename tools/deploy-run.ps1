@@ -8,6 +8,16 @@ function W($t) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:
 
 W "start admin=$((New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
 
+# 2026-12-08 防护：同 deploy-v44-watchdog.ps1 —— 目标比 v44 源新就拒绝降级
+$srcExe = Join-Path $src 'OpenTabletDriver.Slim.exe'
+$dstExe = Join-Path $dest 'OpenTabletDriver.Slim.exe'
+if ((Test-Path -LiteralPath $srcExe) -and (Test-Path -LiteralPath $dstExe) -and
+    ((Get-Item -LiteralPath $dstExe).LastWriteTimeUtc -gt (Get-Item -LiteralPath $srcExe).LastWriteTimeUtc)) {
+    W "refuse downgrade: dest newer than v44 source"
+    W "done"
+    exit 0
+}
+
 Get-Process -Name OtdWatchdog -ErrorAction SilentlyContinue | Stop-Process -Force
 W "watchdog stopped"
 Start-Sleep -Milliseconds 800

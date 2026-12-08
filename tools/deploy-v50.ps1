@@ -47,6 +47,20 @@ $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adminis
 Log "deploy v50 start, elevated=$elevated"
 if (-not $elevated) { Log 'not elevated, abort'; exit 2 }
 
+# ---------------------------------------------------------------- 0.5 脉冲脚本先装到位
+# 下面第 1 步创建/重建的脉冲任务指向 $appDir\otd-watchdog-pulse.vbs，
+# 但以前这里只建任务不装脚本。12/08 现场就因此每 5 分钟弹一次
+# "Windows Script Host 无法找到脚本文件"，所以先复制，失败就别往下走。
+
+try {
+    Copy-Item -LiteralPath 'E:\000 app\OpenTabletDriver\tools\otd-watchdog-pulse.vbs' `
+              -Destination (Join-Path $appDir 'otd-watchdog-pulse.vbs') -Force
+    Log 'pulse vbs installed'
+} catch {
+    Log ('pulse vbs copy failed: ' + $_.Exception.Message)
+    exit 4
+}
+
 # ---------------------------------------------------------------- 1. 计划任务降为普通权限
 
 foreach ($task in @('\OTD Watchdog', '\OTD Watchdog Pulse')) {

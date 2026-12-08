@@ -815,3 +815,30 @@ n>=2 触点，看不到中间是否有单指原始报点。
   `_singlePrev` 和 `_lastPointPositions`。
 - `falsePalmPair` 改为调用 `ResetGestureState()`，剩下的单指继续用上一包位置
   计算增量；手掌点仍在面积/距离规则里被剔除。
+
+## 现场维护（2026-12-08）：脉冲任务每 5 分钟弹"无法找到脚本文件"
+
+**现象**：12/07 起频繁弹 Windows Script Host 对话框 ——
+`无法找到脚本文件 "D:\app\OpenTabletDriver\otd-watchdog-pulse.vbs"`。
+
+**原因**：`\OTD Watchdog Pulse`（`wscript.exe D:\...\otd-watchdog-pulse.vbs`，每 5 分钟）
+是 11/29 建的任务，但 12/07 换 v68 绿色版时整包替换了 D 盘目录，
+`otd-watchdog-pulse.vbs` 与 `OtdWatchdog.exe` 都不在绿色版内容里，跟着一起消失。
+wscript 找不到脚本就弹模态框，任务实例卡在 Running（结果 0x41301），
+点掉后下一轮（+5 分钟）再弹一次。`\OTD Watchdog` 同样指向已不存在的 exe，
+登录时静默失败（0xFFFFFFFF），`data\supervisor.log` 停在 12-07 15:49 之后。
+
+**修复**：
+
+- `tools\otd-watchdog-pulse.vbs` 重写：按脚本自身目录查 `OtdWatchdog.exe`；
+  看护已在跑、或 OTD 已在跑就静默退出；exe 不在也静默退出 —— 任何情况都不再弹对话框。
+- 新增 `tools\install-watchdog.ps1`：换绿色版后跑一次，把看护 exe + 脉冲脚本装回运行目录（普通权限即可）。
+- `tools\deploy-v50.ps1`：建脉冲任务前先把 vbs 复制进 `$appDir`（过去只建任务、不装脚本，是这次弹窗的源头）。
+- `tools\deploy-v44-watchdog.ps1`、`tools\deploy-run.ps1`：目标 exe 比 v44 源新时拒绝覆盖（`\OTD Startup Cleanup` 登录任务还在调用 v44 脚本，之前只是权限不够才没把 v68 降级）。
+- 三个任务的 XML 备份在 `tools\task-backup-20261208\`。
+
+**验证**：11:20 手动 `schtasks /Run` 两个任务 —— 脉冲 `LastTaskResult=0`、无 wscript 残留；
+看护正常启动，识别到已有实例 pid=4140 后按设计退出。
+
+**遗留**：任务本身没有删除（改/删计划任务需要管理员）。`\OTD Startup Cleanup` 靠上面的降级防护兜住；
+如果确认不再需要看护，可在管理员终端里删掉 `\OTD Watchdog`、`\OTD Watchdog Pulse`、`\OTD Startup Cleanup`。

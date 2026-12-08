@@ -13,6 +13,18 @@ function W($text) {
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 W "deploy start admin=$isAdmin pid=$PID"
 
+# 2026-12-08 防护：这是 v44 时代的部署脚本，会把 v44 的 exe 覆盖到运行目录。
+# 「OTD Startup Cleanup」登录任务还在调用它，现场 exe 已经比 v44 新得多，
+# 一旦它拿到足够权限就会把版本悄悄降回 v44。目标比源新时直接拒绝。
+$srcExe = Join-Path $src 'OpenTabletDriver.Slim.exe'
+$dstExe = Join-Path $dest 'OpenTabletDriver.Slim.exe'
+if ((Test-Path -LiteralPath $srcExe) -and (Test-Path -LiteralPath $dstExe) -and
+    ((Get-Item -LiteralPath $dstExe).LastWriteTimeUtc -gt (Get-Item -LiteralPath $srcExe).LastWriteTimeUtc)) {
+    W "refuse downgrade: $dstExe 比 v44 源新，退出"
+    W "deploy done"
+    return
+}
+
 try {
     Get-Process -Name OpenTabletDriver.Slim -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 1000
