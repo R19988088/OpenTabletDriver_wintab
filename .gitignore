@@ -22,3 +22,15 @@ src/**/obj/
 shim/target/
 # 运行日志
 *.log
+
+# ---- 2026-12-08 清理后新增 ----
+# 发版时就地生成的 dist-vNN 目录不进库；本机只留 dist-v68（当前版）
+# 和 dist-v50-watchdog（tools/install-watchdog.ps1 要用）
+/dist-v*/
+# 临时打包目录与旧解包目录
+/dist-backup/
+/_packtest/
+/_package/
+/OTD-Slim-v*/
+/OTD-Wintab-v*/
+/OTD-Wintab-绿色版-*/
