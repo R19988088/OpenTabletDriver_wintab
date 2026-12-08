@@ -8,6 +8,7 @@ dist/
 *.bak-*
 *.pdb
 *.zip
+*.exe
 
 # ---- 2026-11-17 目录整理后新增 ----
 # 归档区与发布产物不进版本库（二进制走 GitHub Releases 或本地 release/）
