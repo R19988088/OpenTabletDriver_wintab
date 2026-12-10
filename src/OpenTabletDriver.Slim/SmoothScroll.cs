@@ -26,6 +26,13 @@ namespace OpenTabletDriver.Slim
         private const double SettlePosition = 0.15;
         private const double SettleVelocity = 0.3;
 
+        /// <summary>
+        /// 落地判据（单位 / 单位每秒）：剩下的位移不到 1 单位、速度也快没了就直接收尾。
+        /// 1 单位是滚轮能表达的最小刻度，再等下去只是把最后一步拖成"过一会儿又踢一下"。
+        /// </summary>
+        private const double LandingPosition = 1.0;
+        private const double LandingVelocity = 48.0;
+
         private const int VkControl = 0x11;
         private const int VkMenu = 0x12;
 
@@ -42,7 +49,6 @@ namespace OpenTabletDriver.Slim
         private static double _lastTick;
         private static double _lastInput;
         private static double _lastOutput;
-        private static double _gestureStart;
         private static double _remainderX;
         private static double _remainderY;
         private static double _intendedX;
@@ -111,7 +117,6 @@ namespace OpenTabletDriver.Slim
                     _active = true;
                     _anchorRoot = root;
                     _lastTick = now;
-                    _gestureStart = now;
                 }
 
                 var ticks = Math.Abs(delta) / UnitsPerNotch;
@@ -284,29 +289,33 @@ namespace OpenTabletDriver.Slim
 
                 var dx = Horizontal.Advance(dt, _response);
                 var dy = Vertical.Advance(dt, _response);
-                var settled = Horizontal.Settled && Vertical.Settled;
-                finished = settled;
+
+                // 数学上的"静止"要等指数尾巴走完，360ms 的配置下接近两秒；手感上
+                // 只剩不到 1 单位、速度也快没了就该收尾，否则最后一步会拖成"过一会儿又踢一下"。
+                var landed = Horizontal.Landed && Vertical.Landed;
+                finished = landed || (Horizontal.Settled && Vertical.Settled);
 
                 _remainderX += dx;
                 _remainderY += dy;
-                horizontal = Consume(ref _remainderX, settled);
-                vertical = Consume(ref _remainderY, settled);
+                horizontal = Consume(ref _remainderX, finished);
+                vertical = Consume(ref _remainderY, finished);
 
-                // 兜底：弹簧万一卡住不收敛，别无限期往外补发
-                if (now - _gestureStart > 1.2)
+                // 兜底：输入停了很久弹簧还没落地（参数极端 / 时钟异常），别无限期往外补发。
+                // 基准是"最后一次输入"而不是第一格——连续滚几秒也不会被它从中间截断。
+                // 3 秒是给 500ms 平滑度 + 高速连滚留的余量：那种组合落地约需 2 秒。
+                if (finished || now - _lastInput > 3.0)
                     finished = true;
 
                 // 收尾对齐：经典控件按整格累加，少 1 单位就会少滚一整格。
                 // 所以一段滚动的合计位移必须精确等于目标值（不是四舍五入到"差不多"）。
+                // 本帧要发的量还没记进 _sentY，对齐时要连它一起算，
+                // 否则这一部分会被重复补一遍（末尾多出来的一跳和"缺一块"都出在这里）。
                 if (finished)
                 {
-                    var fixY = (int)Math.Round(_intendedY - _sentY, MidpointRounding.AwayFromZero);
-                    var fixX = (int)Math.Round(_intendedX - _sentX, MidpointRounding.AwayFromZero);
-                    if (fixY != 0)
-                        vertical += fixY;
-
-                    if (fixX != 0)
-                        horizontal += fixX;
+                    var fixY = (int)Math.Round(_intendedY - (_sentY + vertical), MidpointRounding.AwayFromZero);
+                    var fixX = (int)Math.Round(_intendedX - (_sentX + horizontal), MidpointRounding.AwayFromZero);
+                    vertical += fixY;
+                    horizontal += fixX;
                 }
 
                 if (vertical == 0 && horizontal == 0)
@@ -371,7 +380,6 @@ namespace OpenTabletDriver.Slim
             _gestureUnits = 0;
             _lastInput = 0;
             _lastOutput = 0;
-            _gestureStart = 0;
             _anchorRoot = IntPtr.Zero;
             _active = false;
         }
@@ -490,6 +498,11 @@ namespace OpenTabletDriver.Slim
             public bool Settled =>
                 Math.Abs(_target - _position) < SettlePosition &&
                 Math.Abs(_velocity) < SettleVelocity;
+
+            /// <summary>该收尾了：剩下不到一单位、速度也快没了（比 Settled 松，专门用来结束一段滚动）。</summary>
+            public bool Landed =>
+                Math.Abs(_target - _position) <= LandingPosition &&
+                Math.Abs(_velocity) <= LandingVelocity;
 
             public void Add(double distance, double response, bool directionChanged)
             {
